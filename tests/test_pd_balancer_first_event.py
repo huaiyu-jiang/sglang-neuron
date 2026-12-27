@@ -11,6 +11,7 @@ devices.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import socket
 import unittest
@@ -52,6 +53,9 @@ class FirstEventTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.rooms = {"prefill": [], "decode": []}
         self.answers = []  # the decode's stream for each run; the last one repeats
+        self.refuse_from = None  # the first run whose prefill answers 400 with a body that breaks off
+        self.open_prefill = False  # the first run's prefill answers 200 at once and keeps its stream open
+        self.stall = False  # that prefill answers after the decode's end instead, and its body stays open
         self.client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=WAIT_S))
         self.addAsyncCleanup(self.client.close)
         urls = {}
@@ -108,10 +112,34 @@ class FirstEventTests(unittest.IsolatedAsyncioTestCase):
 
     async def prefill(self, request):
         self.rooms["prefill"].append((await request.json())["bootstrap_room"])
-        return web.json_response({"text": ""})
+        if self.open_prefill and len(self.rooms["prefill"]) == 1:
+            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await stream.prepare(request)
+            with contextlib.suppress(ConnectionError):
+                for _ in range(100 * WAIT_S):  # until the balancer closes the connection
+                    await stream.write(HEARTBEAT)
+                    await asyncio.sleep(0.01)
+                self.fail("the balancer left the first prefill's stream open")
+            self.closed.set()
+            return stream
+        if self.refuse_from is None or len(self.rooms["prefill"]) < self.refuse_from:
+            return web.json_response({"text": ""})
+        if self.stall:
+            await asyncio.sleep(balancer.PREFILL_FAILURE_WAIT_S / 3)
+        response = web.StreamResponse(status=400, headers={"Content-Length": "100"})
+        await response.prepare(request)
+        await response.write(b"too long")
+        if self.stall:
+            await asyncio.sleep(WAIT_S)  # the balancer closes the connection first
+        request.transport.close()
+        return response
+
+    first_decode_waits = second_decode_waits = False
 
     async def decode(self, request):
         self.rooms["decode"].append((await request.json())["bootstrap_room"])
+        if (self.first_decode_waits, self.second_decode_waits, False)[min(len(self.rooms["decode"]), 3) - 1]:
+            await asyncio.sleep(WAIT_S)  # the balancer closes the connection first
         answer = self.answers[min(len(self.rooms["decode"]), len(self.answers)) - 1]
         stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await stream.prepare(request)
@@ -128,13 +156,16 @@ class FirstEventTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.post(self.url, json={"text": "hi", "stream": True, **body}) as response:
             self.assertEqual(response.status, 200)
             got = await response.read()
+        await self.settled()
+        return got
 
-        async def settled():
+    async def settled(self, timeout=WAIT_S):
+        """Wait until the balancer counts no request."""
+        async def idle():
             while any(self.backends.outstanding.values()) or any(self.backends.in_flight.values()):
                 await asyncio.sleep(0)
 
-        await asyncio.wait_for(settled(), WAIT_S)
-        return got
+        await asyncio.wait_for(idle(), timeout)
 
     def statuses(self):
         return [line["status"] for line in self.trace.lines]
@@ -165,6 +196,68 @@ class FirstEventTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.statuses(), ["retried", "failed"])
                 self.assertEqual(len(self.rooms["decode"]), 2)
 
+    async def test_second_run_refused_with_a_broken_body(self):
+        self.refuse_from = 2
+        # the decode of the second run must not answer before the prefill's refusal is in
+        with patch.object(self, "second_decode_waits", True):
+            got = await self.ask(HEARTBEAT, TOKEN + DONE)
+        self.assertTrue(got.endswith(b"\n\n" + DONE), got)
+        self.assertEqual(json.loads(got.removeprefix(b"data: ").removesuffix(DONE))["source"], "prefill")
+        self.assertEqual(self.statuses(), ["retried", "failed"])
+        self.assertEqual((self.trace.lines[-1]["error_source"], self.trace.lines[-1]["error_status"]), ("prefill", 400))
+
+    async def test_refusal_whose_body_stalls(self):
+        """The status is the answer after a bounded wait, not at the request's own timeout."""
+        self.refuse_from, self.stall = 1, True
+        with patch.object(balancer, "ERROR_BODY_WAIT_S", 0.1):
+            got = await asyncio.wait_for(self.ask(HEARTBEAT), WAIT_S / 2)
+        self.assertEqual(json.loads(got.removeprefix(b"data: ").removesuffix(DONE))["source"], "prefill")
+        self.assertEqual(self.statuses(), ["failed"])
+        self.assertEqual((self.trace.lines[-1]["error_source"], self.trace.lines[-1]["error_status"]), ("prefill", 400))
+
+    async def test_open_prefill_stream_does_not_hold_the_retry(self):
+        """A streamed prefill may answer 200 long before it ends its stream."""
+        self.open_prefill, self.closed = True, asyncio.Event()
+        got = await asyncio.wait_for(self.ask(HEARTBEAT, TOKEN + DONE), WAIT_S / 2)
+        self.assertEqual(got, TOKEN + DONE)
+        self.assertEqual(self.statuses(), ["retried", "ok"])
+        await asyncio.wait_for(self.closed.wait(), WAIT_S / 2)
+        self.assertFalse([task for task in asyncio.all_tasks() if "_prefill_failure" in repr(task)])
+
+    async def test_client_leaves_during_the_wait(self):
+        self.answers, self.refuse_from, self.stall = (HEARTBEAT,), 1, True
+        async with self.client.post(self.url, json={"text": "hi", "stream": True}):
+            await asyncio.sleep(2 * balancer.PREFILL_FAILURE_WAIT_S)
+        await self.settled()
+        self.assertEqual(self.statuses(), ["client_left"])
+        self.assertEqual(self.backends.retries, 0)
+
+    async def test_client_leaves_the_second_run(self):
+        """Its trace line does not repeat the first run's error."""
+        self.answers = (HEARTBEAT, TOKEN + DONE)
+        with patch.object(self, "second_decode_waits", True):
+            async with self.client.post(self.url, json={"text": "hi", "stream": True}):
+                async with asyncio.timeout(WAIT_S):
+                    while len(self.rooms["decode"]) < 2:
+                        await asyncio.sleep(0.01)
+            await self.settled(WAIT_S + 2)
+        first, second = self.trace.lines
+        self.assertEqual((first["status"], first["error_source"], first["error_status"]), ("retried", "decode", 502))
+        self.assertEqual((second["status"], second["error_source"], second["error"]), ("client_left", None, None))
+        self.assertEqual(second["retry_reason"], first["error"])
+
+    async def test_refusal_with_a_broken_body_of_a_plain_request(self):
+        self.refuse_from = 1
+        for self.stall in (False, True):
+            with self.subTest(stall=self.stall), patch.object(self, "first_decode_waits", True), \
+                    patch.object(balancer, "ERROR_BODY_WAIT_S", 0.1):
+                self.trace.lines.clear()
+                self.rooms["decode"].clear()
+                async with self.client.post(self.url, json={"text": "hi"}) as response:
+                    self.assertEqual((response.status, (await response.json())["source"]), (400, "prefill"))
+                await self.settled()
+                self.assertEqual(self.statuses(), ["failed"])
+
     async def test_retry_limits_hold(self):
         for retry, body in ((False, {}), (True, {"rid": "client-request-id"})):
             with self.subTest(retry=retry, body=body):
@@ -178,16 +271,16 @@ class FirstEventTests(unittest.IsolatedAsyncioTestCase):
         """A prefill failure that arrives together with the decode's end is the answer, so its 4xx is not retried."""
 
         class Response:
-            """One half's answer, whose body is there already, or a little after its headers, or breaks off."""
+            """One half's answer, whose body is there already, or ``late`` seconds after its headers, or fails with
+            the error ``broken``."""
 
-            def __init__(self, status, body, late=False, broken=False):
+            def __init__(self, status, body, late=0, broken=None):
                 self.status, self.body, self.content, self.late, self.broken = status, body, self, late, broken
 
             async def read(self):
-                if self.late:
-                    await asyncio.sleep(0.01)
-                if self.broken:
-                    raise aiohttp.ClientPayloadError("the body broke off")
+                await asyncio.sleep(self.late)
+                if self.broken is not None:
+                    raise self.broken
                 return self.body
 
             async def iter_any(self):
@@ -195,27 +288,36 @@ class FirstEventTests(unittest.IsolatedAsyncioTestCase):
                     yield chunk
 
             async def __aiter__(self):
-                if self.late:
-                    await asyncio.sleep(0.01)
+                await asyncio.sleep(self.late)
                 for line in self.body.splitlines(keepends=True):
                     yield line
 
         refused = b'data: {"error":{"message":"too long","code":400}}\n\n' + DONE
-        for name, prefill, source, status, retryable in (
-            ("refused in its stream", Response(200, refused), "prefill", 400, False),
-            ("refused by its status", Response(400, b"too long"), "prefill", 400, False),
-            ("refused, its body still on the way", Response(400, b"too long", late=True), "prefill", 400, False),
-            ("refused, its body breaking off", Response(400, b"", broken=True), "prefill", 400, False),
-            ("refused in its stream a moment later", Response(200, refused, late=True), "prefill", 400, False),
-            ("no failure", Response(200, TOKEN + DONE), "decode", 502, True),
-            ("still running", None, "decode", 502, True),
+        broke, timeout = aiohttp.ClientPayloadError("the body broke off"), asyncio.TimeoutError()
+        long = 3 * balancer.PREFILL_FAILURE_WAIT_S
+        # headers: when the prefill's status arrives, in seconds after the decode's end (None: never)
+        for name, headers, prefill, source, status, retryable in (
+            ("refused in its stream", 0, Response(200, refused), "prefill", 400, False),
+            ("refused by its status", 0, Response(400, b"too long"), "prefill", 400, False),
+            ("refused, its body still on the way", 0, Response(400, b"too long", late=long), "prefill", 400, False),
+            ("refused a moment later, its body slow", 0.01, Response(400, b"too long", late=long), "prefill", 400, False),
+            ("refused, its body breaking off", 0, Response(400, b"", broken=broke), "prefill", 400, False),
+            ("refused, its body timing out", 0, Response(400, b"", broken=timeout), "prefill", 400, False),
+            ("failed, its body breaking off", 0, Response(503, b"", broken=broke), "prefill", 503, True),
+            ("failed, its body never coming", 0, Response(503, b"", late=WAIT_S), "prefill", 503, True),
+            ("failed, its body timing out", 0, Response(503, b"", broken=timeout), "prefill", 503, False),
+            ("refused in its stream a moment later", 0, Response(200, refused, late=0.01), "prefill", 400, False),
+            ("no failure", 0, Response(200, TOKEN + DONE), "decode", 502, True),
+            ("still running", None, None, "decode", 502, True),
         ):
             with self.subTest(name):
                 attempt = balancer._Attempt.__new__(balancer._Attempt)
                 attempt.p_task = asyncio.get_running_loop().create_future()
                 attempt.d_task = asyncio.get_running_loop().create_future()
-                if prefill is not None:
+                if headers == 0:
                     attempt.p_task.set_result(prefill)
+                elif headers is not None:
+                    asyncio.get_running_loop().call_later(headers, attempt.p_task.set_result, prefill)
                 attempt.d_task.set_result(Response(200, HEARTBEAT))
                 held, failure = await asyncio.wait_for(attempt.first_event(), WAIT_S)
                 self.assertEqual(held, b"")

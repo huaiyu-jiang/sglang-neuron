@@ -8,7 +8,8 @@ server with the fewest requests in flight. A client's ``routed_dp_rank`` names a
 server in order, which the determinism check uses to reach every rank.
 
 Both halves are posted at once (SGLang's push protocol), and whichever fails first is the request's answer, so neither
-half waits out the other's bootstrap timeout. A streamed request does not wait for the prefill's answer: SGLang's chat
+half waits out the other's bootstrap timeout; after a decode stream that ends without an event, a prefill failure within
+PREFILL_FAILURE_WAIT_S is the answer instead. A streamed request does not wait for the prefill's answer: SGLang's chat
 and completions endpoints send a streamed response's 200 only with its first chunk, and a PD prefill gives that chunk
 only when it answers the request, which a pipelined prefill can do several chunk times after the KV landed. So the
 balancer streams the decode's answer as soon as the decode answers 200, and it watches the prefill (its status, then
@@ -72,6 +73,8 @@ SESSION_HEADERS = ("x-session-id", "x-correlation-id", "x-dynamo-session-id")
 CONNECT_PAUSES_S = (0.05, 0.15)
 # how long a decode stream that ended before its first event waits for a prefill failure that arrives beside it
 PREFILL_FAILURE_WAIT_S = 0.05
+# how long the body of a half's error status may take: the status is the answer without it
+ERROR_BODY_WAIT_S = 1.0
 GC_THRESHOLDS = (100_000, 50, 1000)
 TRACE_FLUSH_S = 1.0
 # the milestones of a trace line, each as ``<name>_ms`` after the request's receipt (Trace)
@@ -316,9 +319,7 @@ class _Attempt:
                     other.cancel()
                 if error is not None:
                     return _Failure.of_exception(source, error)
-                response = task.result()
-                text = (await response.read()).decode(errors="replace")
-                return _Failure(source, response.status, text, response.status >= 500)
+                return await _status_failure(task.result(), source)
             if self.request.streamed and self.d_task in done:
                 return None
         return None
@@ -334,11 +335,7 @@ class _Attempt:
         except Exception as error:  # noqa: BLE001 - a transport error of the prefill half
             return _Failure.of_exception("prefill", error)
         if response.status != 200:
-            try:
-                text = (await response.read()).decode(errors="replace")
-            except (aiohttp.ClientError, asyncio.TimeoutError) as error:   # the status alone decides on a retry
-                text = f"{type(error).__name__}: {error}"
-            return _Failure("prefill", response.status, text, response.status >= 500)
+            return await _status_failure(response, "prefill")
         return await _stream_failure(response, "prefill")
 
     async def first_event(self) -> Tuple[bytes, Optional[_Failure]]:
@@ -361,11 +358,12 @@ class _Attempt:
             except Exception as error:
                 return b"", _Failure.of_exception("decode", error)
             if line is None:
-                # a prefill that failed too is the cause, and tells whether a second run can help: read a refusal to its
-                # end, and give any other failure a moment to arrive
-                refused = (self.p_task.done() and self.p_task.exception() is None
-                           and self.p_task.result().status != 200)
-                await asyncio.wait({watcher}, timeout=None if refused else PREFILL_FAILURE_WAIT_S)
+                # a prefill that failed too is the cause, and tells whether a second run can help: give its failure a
+                # moment to arrive, and read the body of a status that did
+                await asyncio.wait({watcher}, timeout=PREFILL_FAILURE_WAIT_S)
+                if (not watcher.done() and self.p_task.done() and self.p_task.exception() is None
+                        and self.p_task.result().status != 200):
+                    await asyncio.wait({watcher})  # _status_failure bounds it
                 failure = _watched(watcher) if watcher.done() else None
                 return b"", failure or _Failure("decode", 502, "the decode's stream ended before its first event",
                                                 True)
@@ -425,6 +423,20 @@ def _answered(task: asyncio.Future) -> bool:
         return task.done()
     at_eof = getattr(getattr(task.result(), "content", None), "at_eof", None)
     return at_eof is None or bool(at_eof())
+
+
+async def _status_failure(response: aiohttp.ClientResponse, source: str) -> _Failure:
+    """The failure a half's status other than 200 reports. The status stands when the body breaks off or takes longer
+    than ERROR_BODY_WAIT_S; the request's own timeout means its budget is spent, so nothing is retried after it."""
+    retryable = response.status >= 500
+    limit = asyncio.timeout(ERROR_BODY_WAIT_S)
+    try:
+        async with limit:
+            text = (await response.read()).decode(errors="replace")
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        text = "the error's body did not arrive" if limit.expired() else f"{type(error).__name__}: {error}"
+        retryable = retryable and (limit.expired() or not isinstance(error, asyncio.TimeoutError))
+    return _Failure(source, response.status, text, retryable)
 
 
 def _watched(watcher: asyncio.Future) -> Optional[_Failure]:
@@ -625,7 +637,8 @@ async def _stream(request: _Request, attempt: _Attempt):
         held, failure = await attempt.first_event()
         if failure is not None and request.may_retry(failure):
             attempt = await request.retry(attempt, failure)
-            held, failure = b"", await attempt.accepted()
+            held, failure = b"", None  # the first run's failure is on its own trace line
+            failure = await attempt.accepted()
             if failure is None:
                 held, failure = await attempt.first_event()
         if failure is not None and not held:
