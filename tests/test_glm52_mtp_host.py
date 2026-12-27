@@ -18,22 +18,24 @@ from sglang_neuron.models.glm52.mtp import host
 from sglang_neuron.models.glm52.mtp import step as mtp_step
 
 
-class NoCopyTokens(array):
-    """SGLang's token array, refusing whatever reads or copies more than single tokens."""
+class LastTokenOnly:
+    """A token history that gives its length and its last token, and refuses every other read. It is no array, whose
+    buffer a copy could take without a Python call."""
 
-    def _refuse(self, *_args):
-        raise AssertionError("a fresh slot's control row must not copy the token history")
+    def __init__(self, tokens):
+        self._tokens = tuple(tokens)
 
-    __iter__ = __add__ = __radd__ = tolist = tobytes = _refuse
+    def __len__(self):
+        return len(self._tokens)
 
     def __getitem__(self, index):
-        if isinstance(index, slice):
-            self._refuse()
-        return super().__getitem__(index)
+        if index not in (-1, len(self) - 1):
+            raise AssertionError("a fresh slot's control row must read the last token alone")
+        return self._tokens[index]
 
 
 def request(prompt, output, kind=array):
-    build = (lambda ids: kind("q", ids)) if issubclass(kind, array) else kind
+    build = (lambda ids: array("q", ids)) if kind is array else kind
     return SimpleNamespace(origin_input_ids=build(prompt), output_ids=build(output))
 
 
@@ -72,7 +74,7 @@ class FreshControlTests(unittest.TestCase):
         for output, position, token in (([42], 4096, 42), ([], 4095, 4095)):
             with self.subTest(output=output):
                 ctrl = torch.zeros(1, mtp_step.CTRL_COLUMNS, dtype=torch.int32)
-                host.fresh_control(request(prompt, output, NoCopyTokens), 0, ctrl)
+                host.fresh_control(request(prompt, output, LastTokenOnly), 0, ctrl)
                 self.assertEqual(ctrl[0].tolist(), row(position, token))
 
     def test_step_control_writes_fresh_slots_only(self):
