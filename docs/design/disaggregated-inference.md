@@ -480,13 +480,13 @@ reads the prefill's stream until the decode's first chunk, and ends the request 
 
 A request that fails before the client got a byte is run again once, on a new prefill pick, room and decode pick (the
 same decode rank when the client named one). That covers a 5xx from either half, a failed or broken connection, a
-streamed prefill's failure, and a decode whose first event is an error, such as a failed KV transfer. A 4xx is final,
-and so is anything after the first chunk. A request that names its own `rid` runs once, since a server refuses a rid
-it still holds. The balancer closes the first run's connections before the retry, so both servers abort it, logs the
-retry and counts it in `balancer_retries`. It holds the decode's bytes only until the first whole event, so a retry
-costs nothing on success. A refused connection is posted again up to three times, 50 and 150 ms apart; a dropped one
-is not, since the server may already hold that room. `--no-retry` shows every server failure, which a retry would
-hide.
+streamed prefill's failure, a decode whose first event is an error, such as a failed KV transfer, and a decode whose
+stream ends before its first event. A 4xx is final, and so is anything after the first chunk. A request that names its
+own `rid` runs once, since a server refuses a rid it still holds. The balancer closes the first run's connections before
+the retry, so both servers abort it, logs the retry and counts it in `balancer_retries`. It holds the decode's bytes
+only until the first whole event, so a retry costs nothing on success. A refused connection is posted again up to three
+times, 50 and 150 ms apart; a dropped one is not, since the server may already hold that room. `--no-retry` shows every
+server failure, which a retry would hide.
 
 The client's `x-session-id`, `x-correlation-id` and `x-dynamo-session-id` headers reach both halves. Its `Authorization`
 header reaches both halves too, and every server that `/server_info`, `/flush_cache`, `/v1/models` and `/model_info` (or
