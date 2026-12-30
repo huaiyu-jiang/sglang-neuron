@@ -231,6 +231,46 @@ docker run --rm --init --ipc=host --cap-add SYS_NICE \
       --output-path /out --output-file-name t2v_480p.mp4
 ```
 
+## Step skipping
+
+`--enable-spectrum` makes a T2V request run the DiT on only part of its denoising steps. Every other
+step reuses the last DiT step's noise prediction, after CFG, so it runs no DiT graph and no
+collective, only the scheduler. It is off by default, and it changes the video: use it where a close
+variant of the full run is good enough.
+
+The steps follow the schedule and the parameter names of SGLang's Spectrum
+([paper](https://arxiv.org/abs/2603.01623)), but nothing is forecast. Each expert's first step always
+runs, and the window starts afresh at the switch to the low-noise expert.
+
+| `spectrum_params` | Flag | Default | Effect |
+|---|---|---|---|
+| `warmup_steps` | `--spectrum-warmup-steps` | the whole high-noise stage, at least 5 | Steps from the start that all run the DiT |
+| `window_size` | `--spectrum-window-size` | 2.0 | After the warm-up, one step in `floor(window)` runs |
+| `flex_window` | `--spectrum-flex-window` | 0.75 | Added to the window after each of those runs |
+
+Over HTTP, send `"enable_spectrum": true` and, if needed, `"spectrum_params": {"warmup_steps": 12}`
+in the request. The log line then ends with the number of steps that ran the DiT (`dit_steps=24`),
+and `step_p50` is the median of those steps.
+
+At 40 steps, on four prompts that were not used to choose the schedule (480 x 832, 81 frames, one
+seed), against the 40-step video:
+
+| Setting | DiT steps | SSIM, mean | SSIM, worst frame |
+|---|---|---|---|
+| default | 24 | 0.897 | 0.844 |
+| `warmup_steps` 12 | 21 | 0.860 | 0.780 |
+
+These numbers come from the same schedule and scheduler with the Diffusers DiT on a GPU. Neither the
+speed nor the quality has been measured on Trainium yet. A scene can fare worse: in an earlier
+round, which forecast the noise instead of reusing it, the default's 24 steps gave 0.806 (worst frame
+0.746) on a night market. Skipping high-noise steps costs the most quality, and changed that scene's
+signs and passers-by.
+
+A value other than SGLang's default for one of the forecast's parameters (`w`, `lam`, `m`,
+`history_size`, `tau_num_steps`, `taylor_order`) is refused, and so is step skipping for I2V, which
+has not been measured. As in SGLang, a `--spectrum-*` flag alone also turns step skipping on. In Python, pass
+`spectrum_params` as a dict: a `SpectrumParams` object carries SGLang's own default, 5 warm-up steps.
+
 ## FP8 on Trn3
 
 On Trn3, `--quantization fp8` runs the T2V DiT's block projections on FP8 weights, in both experts.
@@ -367,5 +407,6 @@ is expected. The 3600 s lock timeout lets the other ranks wait while one rank co
 - A DiT quantization other than `fp8`, FP8 on a host other than Trn3, FP8 for I2V, ignored layers
   (`--quantization-ignored-layers`, `--component-quantization-ignored-layers.*`), and any other
   component's quantization flag (such as `--text-encoder-quantization`), at model load.
+- `--enable-spectrum` for I2V, and Spectrum's forecast parameters ([Step skipping](#step-skipping)).
 - Cache-DiT is not implemented.
 - One prompt per request; several videos per prompt run one after another.

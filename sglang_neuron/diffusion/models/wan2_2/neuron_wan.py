@@ -658,6 +658,40 @@ def select_expert(
     raise RuntimeError("No transformer available for high-noise stage")
 
 
+# SGLang's default warm-up: the least the default takes, for a run without a high-noise stage.
+MIN_DEFAULT_WARMUP_STEPS = 5
+
+
+def dit_step_mask(
+    low_noise: list[bool], warmup_steps: int | None, window_size: float, flex_window: float
+) -> list[bool]:
+    """Which steps run the DiT when step skipping is on; ``low_noise`` gives each step's stage.
+
+    The rule after the warm-up is SGLang's ``SpectrumMixin.begin_spectrum_step``: a step runs when
+    ``floor(window)`` steps have passed since the last run, and each such run widens the window by
+    ``flex_window``. Here it starts afresh at the switch to the low-noise expert, whose first step
+    always runs: the other expert's noise is no stand-in for it. ``warmup_steps=None`` warms up over
+    the whole high-noise stage, and at least ``MIN_DEFAULT_WARMUP_STEPS``.
+    """
+    mask = []
+    stage, skipped, window = None, 0, window_size
+    for i, low in enumerate(low_noise):
+        if warmup_steps is None:
+            warm = not low or i < MIN_DEFAULT_WARMUP_STEPS
+        else:
+            warm = i < warmup_steps
+        first = low != stage
+        if first:
+            stage, skipped, window = low, 0, window_size
+        due = not warm and (skipped + 1) % max(1, math.floor(window)) == 0
+        if due:
+            window = round(window + flex_window, 3)
+        run = first or warm or due
+        skipped = 0 if run else skipped + 1
+        mask.append(run)
+    return mask
+
+
 def resolve_guidance(guidance_scale: float | None, guidance_scale_2: float | None, default: float):
     """``(guidance for transformer, guidance for transformer_2)``; ``guidance_scale_2`` falls
     back to ``guidance_scale``."""
@@ -1313,14 +1347,27 @@ class NeuronWanModel(nn.Module):
         boundary: float | None,
         condition: torch.Tensor | None = None,
         marks: StageMarks | None = None,
+        dit_steps: list[bool] | None = None,
     ) -> tuple[torch.Tensor, list]:
         """The UniPC loop over both experts; returns the final latents and the step marks.
 
+        ``dit_steps`` (``dit_step_mask``) marks the steps that run the DiT; ``None`` is all of them.
+        A skipped step reuses the last DiT step's noise prediction, after CFG: every rank already
+        holds it, so the step runs no DiT, no collective and no graph but the scheduler's.
         ``marks`` marks the start and the end of every step (``num_steps + 1`` marks).
         """
         marks = marks or StageMarks(device_events=False)
         step_marks = [marks.mark()]
-        for host_t, t in zip(schedule.timesteps, schedule.device_timesteps, strict=True):
+        if dit_steps is None:
+            dit_steps = [True] * len(schedule.timesteps)
+        noise_pred = None
+        for host_t, t, run_dit in zip(
+            schedule.timesteps, schedule.device_timesteps, dit_steps, strict=True
+        ):
+            if not run_dit:
+                latents = scheduler.step(noise_pred, host_t, latents, return_dict=False)[0]
+                step_marks.append(marks.mark())
+                continue
             index, use_guidance_2 = select_expert(
                 host_t,
                 boundary,
@@ -1403,13 +1450,18 @@ class NeuronWanModel(nn.Module):
         generators: list[torch.Generator] | None = None,
         image=None,
         max_sequence_length: int = 512,
+        spectrum=None,
     ) -> tuple[torch.Tensor | None, dict]:
         """Generate one video per generator for one prompt (and, for I2V, one first frame).
+
+        ``spectrum`` (``warmup_steps``, ``window_size``, ``flex_window``) turns on step skipping.
 
         Returns ``(videos, metrics)``: on the output rank a ``[n, 3, F, H, W]`` CPU tensor in
         [-1, 1] in the VAE dtype; ``None`` on the other ranks.
         """
         t_start = time.perf_counter()
+        if spectrum is not None and self.is_i2v:
+            raise ValueError("Wan2.2 I2V on Neuron does not support enable_spectrum; T2V does")
         if generators is None:
             generators = [torch.Generator(device="cpu").manual_seed(0)]
         n = len(generators)
@@ -1434,6 +1486,14 @@ class NeuronWanModel(nn.Module):
         # model keeps; see NeuronFluxModel.generate).
         scheduler, schedule = self.prepare_timesteps(num_steps, flow_shift)
         boundary = boundary_timestep(boundary_ratio, scheduler.config.num_train_timesteps)
+        dit_steps = None
+        if spectrum is not None:
+            dit_steps = dit_step_mask(
+                [boundary is not None and t < boundary for t in schedule.timesteps],
+                spectrum.warmup_steps,
+                spectrum.window_size,
+                spectrum.flex_window,
+            )
         noise = self.prepare_latents(height, width, num_frames, generators)
         image_tensor = None
         if self.is_i2v:
@@ -1475,6 +1535,7 @@ class NeuronWanModel(nn.Module):
                     boundary=boundary,
                     condition=condition,
                     marks=marks,
+                    dit_steps=dit_steps,
                 )
                 # Free the denoise-only device tensors before the VAE decode, the request's memory
                 # peak: the cross-attention K/V (about 100 MiB per context per rank at 1080p; the
@@ -1495,12 +1556,15 @@ class NeuronWanModel(nn.Module):
         e2e_forward_seconds = time.perf_counter() - t_start
         # After the output rank's video copy: its device events are complete.
         step_seconds = [marks.seconds(a, b) for a, b in zip(step_marks, step_marks[1:])]
+        dit_seconds = step_seconds
+        if dit_steps is not None:
+            dit_seconds = [s for s, run in zip(step_seconds, dit_steps, strict=True) if run]
         metrics = {
             "text_encode_seconds": marks.seconds(text_start, condition_start),
             "vae_encode_seconds": marks.seconds(condition_start, condition_end),
             "denoise_seconds": sum(marks.seconds(start, end) for start, end, _ in spans),
             "denoise_step_seconds": step_seconds,
-            "denoise_step_p50_seconds": statistics.median(step_seconds) if step_seconds else 0.0,
+            "denoise_step_p50_seconds": statistics.median(dit_seconds) if dit_seconds else 0.0,
             "vae_decode_seconds": sum(marks.seconds(start, end) for _, start, end in spans),
             "e2e_forward_seconds": e2e_forward_seconds,
             "num_videos": n,
@@ -1508,6 +1572,7 @@ class NeuronWanModel(nn.Module):
             "width": width,
             "num_frames": num_frames,
             "num_steps": len(step_seconds),
+            "num_dit_steps": None if dit_steps is None else sum(dit_steps),
             "guidance_scale": guidance_low,
             "guidance_scale_2": guidance_high,
             "flow_shift": flow_shift,
@@ -1522,7 +1587,7 @@ class NeuronWanModel(nn.Module):
 
 def describe(metrics: dict[str, Any]) -> str:
     """One log line for a request's metrics, in the format the device end-to-end test parses."""
-    return (
+    line = (
         "[NeuronWan] {task} {width}x{height}x{num_frames} steps={num_steps} "
         "flow_shift={flow_shift} boundary={boundary_ratio} guidance={guidance_scale}/"
         "{guidance_scale_2} cfg_parallel={cfg_parallel_size} e2e_forward={e2e:.3f}s "
@@ -1537,3 +1602,6 @@ def describe(metrics: dict[str, Any]) -> str:
         dec=metrics["vae_decode_seconds"],
         **metrics,
     )
+    if metrics["num_dit_steps"] is not None:
+        line += f" dit_steps={metrics['num_dit_steps']}"
+    return line

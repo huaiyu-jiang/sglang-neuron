@@ -42,6 +42,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.wan import (
     Wan2_2_I2V_A14B_Config,
     Wan2_2_T2V_A14B_Config,
 )
+from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
 from sglang.multimodal_gen.configs.sample.wan import (
     Wan2_2_I2V_A14B_SamplingParam,
     Wan2_2_T2V_A14B_SamplingParam,
@@ -87,6 +88,46 @@ _I2V_RESOLUTIONS = (
 )
 
 
+# SpectrumParams fields of the forecast, which the Neuron model does not run.
+_SPECTRUM_FORECAST_FIELDS = ("w", "lam", "m", "history_size", "tau_num_steps", "taylor_order")
+
+
+@dataclass
+class NeuronWanSpectrumParams(SpectrumParams):
+    """SGLang's Spectrum step schedule for the Neuron Wan model.
+
+    A skipped step reuses the last noise prediction instead of forecasting DiT features, so the
+    forecast's fields must keep SGLang's defaults. ``warmup_steps=None`` (the default here, 5 in
+    SGLang) warms up over the whole high-noise stage, and at least 5 steps.
+    """
+
+    warmup_steps: int | None = None
+
+    def __post_init__(self) -> None:
+        warmup_steps = self.warmup_steps
+        if warmup_steps is None:
+            self.warmup_steps = 0
+        super().__post_init__()
+        self.warmup_steps = warmup_steps
+        for name in _SPECTRUM_FORECAST_FIELDS:
+            if getattr(self, name) != getattr(SpectrumParams, name):
+                raise ValueError(
+                    f"Wan2.2 on Neuron reuses the last noise prediction on a skipped step and "
+                    f"does not forecast it, so Spectrum {name} cannot be set"
+                )
+
+    @classmethod
+    def resolve(cls, params) -> "NeuronWanSpectrumParams":
+        """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
+        if isinstance(params, SpectrumParams):
+            params = dataclasses.asdict(params)
+        elif params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            raise ValueError(f"spectrum_params must be an object, got {params!r}")
+        return cls(**params)
+
+
 @dataclass
 class NeuronWan22T2VA14BConfig(Wan2_2_T2V_A14B_Config):
     """SGLang's Wan2.2 T2V A14B config with the reference flow shift (5.0, not 12.0)."""
@@ -127,7 +168,16 @@ class NeuronWan22T2VA14BSamplingParam(Wan2_2_T2V_A14B_SamplingParam):
         # The Neuron model shards the sequence itself; SGLang's frame alignment for
         # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
         self.adjust_frames = False
+        if not isinstance(self.enable_spectrum, bool):
+            raise ValueError(f"enable_spectrum must be a bool, got {self.enable_spectrum!r}")
+        if self.enable_spectrum:
+            # Before SGLang fills in its own defaults.
+            self.spectrum_params = NeuronWanSpectrumParams.resolve(self.spectrum_params)
         super().__post_init__()
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | {"enable_spectrum", "spectrum_params"}
 
 
 @dataclass
@@ -145,7 +195,14 @@ class NeuronWan22I2VA14BSamplingParam(Wan2_2_I2V_A14B_SamplingParam):
 
     def __post_init__(self) -> None:
         self.adjust_frames = False
+        if self.enable_spectrum:
+            raise ValueError("Wan2.2 I2V on Neuron does not support enable_spectrum; T2V does")
         super().__post_init__()
+
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        # Declared so that a request that asks for it is refused, not served without it.
+        return super().video_request_extra_fields() | {"enable_spectrum"}
 
 
 def reference_vae_patch_parallel_size(i2v: bool, height: int, width: int) -> int:
@@ -353,7 +410,10 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
         "boundary_ratio": None if boundary_ratio is None else float(boundary_ratio),
         "generators": generators_for(batch, n),
         "max_sequence_length": int(batch.max_sequence_length or 512),
+        "spectrum": None,
     }
+    if batch.enable_spectrum:
+        params["spectrum"] = NeuronWanSpectrumParams.resolve(batch.spectrum_params)
     if i2v:
         if params["height"] % 16 or params["width"] % 16:
             # I2V does not round the size.
