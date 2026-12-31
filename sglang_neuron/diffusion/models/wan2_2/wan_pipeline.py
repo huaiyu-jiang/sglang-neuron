@@ -30,12 +30,15 @@ local directories of that basename (or ``--model-id Wan2.2-T2V-A14B-Diffusers``)
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import functools
+import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from sglang.multimodal_gen.configs.pipeline_configs.wan import (
@@ -54,6 +57,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 
 from sglang_neuron.diffusion.models.wan2_2.checkpoint import is_wan22_a14b
+from sglang_neuron.diffusion.models.wan2_2.neuron_wan import NoiseReuseParams
 from sglang_neuron.diffusion.quantization.components import dit_quantizations
 from sglang_neuron.diffusion.output import to_golden_frames, to_output_video
 
@@ -88,44 +92,95 @@ _I2V_RESOLUTIONS = (
 )
 
 
-# SpectrumParams fields of the forecast, which the Neuron model does not run.
-_SPECTRUM_FORECAST_FIELDS = ("w", "lam", "m", "history_size", "tau_num_steps", "taylor_order")
+def resolve_noise_reuse(params) -> NoiseReuseParams:
+    """A request's ``noise_reuse_params``, checked: ``None``, a dict or a ``NoiseReuseParams``."""
+    if isinstance(params, NoiseReuseParams):
+        params = dataclasses.asdict(params)
+    params = _params_dict("noise_reuse_params", params, NoiseReuseParams)
+    reuse = NoiseReuseParams(**params)
+    # The bounds are SGLang's, for the same names.
+    SpectrumParams(
+        warmup_steps=0 if reuse.warmup_steps is None else reuse.warmup_steps,
+        window_size=reuse.window_size,
+        flex_window=reuse.flex_window,
+    )
+    return reuse
+
+
+def resolve_spectrum(params) -> SpectrumParams:
+    """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
+    if isinstance(params, SpectrumParams):
+        params = dataclasses.asdict(params)
+    return SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
+
+
+def _params_dict(name: str, params, cls) -> dict:
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError(f"{name} must be an object, got {params!r}")
+    unknown = set(params) - {f.name for f in dataclasses.fields(cls)}
+    if unknown:
+        raise ValueError(f"unknown {name}: {sorted(map(str, unknown))}")
+    return params
+
+
+def add_step_skipping_cli_args(parser) -> None:
+    """Register the noise reuse flags (SGLang's resolved-config hook); ``--enable-spectrum`` and
+    its parameters are SGLang's own flags."""
+    group = parser.add_argument_group("Wan2.2 (Neuron)")
+    group.add_argument(
+        "--enable-noise-reuse",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Run the DiT on part of the denoising steps and reuse its last noise prediction on "
+        "the others. Lossy.",
+    )
+    group.add_argument(
+        "--noise-reuse-params",
+        type=json.loads,
+        default=argparse.SUPPRESS,
+        help="JSON object with warmup_steps, window_size and flex_window; also turns noise reuse "
+        "on.",
+    )
 
 
 @dataclass
-class NeuronWanSpectrumParams(SpectrumParams):
-    """SGLang's Spectrum step schedule for the Neuron Wan model.
+class _StepSkippingParams:
+    """Step skipping of a Wan2.2 request: SGLang's ``enable_spectrum`` and Neuron's noise reuse.
 
-    A skipped step reuses the last noise prediction instead of forecasting DiT features, so the
-    forecast's fields must keep SGLang's defaults. ``warmup_steps=None`` (the default here, 5 in
-    SGLang) warms up over the whole high-noise stage, and at least 5 steps.
+    ``noise_reuse_params`` turns noise reuse on unless ``enable_noise_reuse`` is ``False``.
     """
 
-    warmup_steps: int | None = None
+    enable_noise_reuse: bool | None = None
+    noise_reuse_params: Any = None  # NoiseReuseParams
 
     def __post_init__(self) -> None:
-        warmup_steps = self.warmup_steps
-        if warmup_steps is None:
-            self.warmup_steps = 0
+        # The Neuron model shards the sequence itself; SGLang's frame alignment for
+        # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
+        self.adjust_frames = False
+        for name in ("enable_spectrum", "enable_noise_reuse"):
+            value = getattr(self, name)
+            if not isinstance(value, bool) and (name == "enable_spectrum" or value is not None):
+                raise ValueError(f"{name} must be a bool, got {value!r}")
+        if self.enable_noise_reuse is None and self.noise_reuse_params is not None:
+            self.enable_noise_reuse = True
+        if self.enable_noise_reuse:
+            if self.enable_spectrum:
+                raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
+            self.noise_reuse_params = resolve_noise_reuse(self.noise_reuse_params)
+        if self.enable_spectrum:
+            self.spectrum_params = resolve_spectrum(self.spectrum_params)
         super().__post_init__()
-        self.warmup_steps = warmup_steps
-        for name in _SPECTRUM_FORECAST_FIELDS:
-            if getattr(self, name) != getattr(SpectrumParams, name):
-                raise ValueError(
-                    f"Wan2.2 on Neuron reuses the last noise prediction on a skipped step and "
-                    f"does not forecast it, so Spectrum {name} cannot be set"
-                )
 
     @classmethod
-    def resolve(cls, params) -> "NeuronWanSpectrumParams":
-        """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
-        if isinstance(params, SpectrumParams):
-            params = dataclasses.asdict(params)
-        elif params is None:
-            params = {}
-        elif not isinstance(params, dict):
-            raise ValueError(f"spectrum_params must be an object, got {params!r}")
-        return cls(**params)
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        return super().video_request_extra_fields() | {
+            "enable_spectrum",
+            "spectrum_params",
+            "enable_noise_reuse",
+            "noise_reuse_params",
+        }
 
 
 @dataclass
@@ -133,6 +188,7 @@ class NeuronWan22T2VA14BConfig(Wan2_2_T2V_A14B_Config):
     """SGLang's Wan2.2 T2V A14B config with the reference flow shift (5.0, not 12.0)."""
 
     flow_shift: float | None = REFERENCE_FLOW_SHIFT
+    add_pipeline_cli_args = staticmethod(add_step_skipping_cli_args)
 
 
 @dataclass
@@ -140,10 +196,11 @@ class NeuronWan22I2VA14BConfig(Wan2_2_I2V_A14B_Config):
     """SGLang's Wan2.2 I2V A14B config (its flow shift, 5.0, is the reference one)."""
 
     flow_shift: float | None = REFERENCE_FLOW_SHIFT
+    add_pipeline_cli_args = staticmethod(add_step_skipping_cli_args)
 
 
 @dataclass
-class NeuronWan22T2VA14BSamplingParam(Wan2_2_T2V_A14B_SamplingParam):
+class NeuronWan22T2VA14BSamplingParam(_StepSkippingParams, Wan2_2_T2V_A14B_SamplingParam):
     """The reference request defaults: guidance 5.0 for both experts, no negative prompt,
     480 x 832, 81 frames whatever the GPU count.
 
@@ -164,24 +221,9 @@ class NeuronWan22T2VA14BSamplingParam(Wan2_2_T2V_A14B_SamplingParam):
         default_factory=lambda: list(_T2V_RESOLUTIONS)
     )
 
-    def __post_init__(self) -> None:
-        # The Neuron model shards the sequence itself; SGLang's frame alignment for
-        # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
-        self.adjust_frames = False
-        if not isinstance(self.enable_spectrum, bool):
-            raise ValueError(f"enable_spectrum must be a bool, got {self.enable_spectrum!r}")
-        if self.enable_spectrum:
-            # Before SGLang fills in its own defaults.
-            self.spectrum_params = NeuronWanSpectrumParams.resolve(self.spectrum_params)
-        super().__post_init__()
-
-    @classmethod
-    def video_request_extra_fields(cls) -> frozenset[str]:
-        return super().video_request_extra_fields() | {"enable_spectrum", "spectrum_params"}
-
 
 @dataclass
-class NeuronWan22I2VA14BSamplingParam(Wan2_2_I2V_A14B_SamplingParam):
+class NeuronWan22I2VA14BSamplingParam(_StepSkippingParams, Wan2_2_I2V_A14B_SamplingParam):
     """The reference request defaults: guidance 5.0 for both experts, no negative prompt,
     480 x 832, 81 frames whatever the GPU count (see ``NeuronWan22T2VA14BSamplingParam`` for the
     request ``flow_shift`` and ``guidance_scale_2`` differences from the reference pipeline)."""
@@ -192,17 +234,6 @@ class NeuronWan22I2VA14BSamplingParam(Wan2_2_I2V_A14B_SamplingParam):
     supported_resolutions: list[tuple[int, int]] | None = field(
         default_factory=lambda: list(_I2V_RESOLUTIONS)
     )
-
-    def __post_init__(self) -> None:
-        self.adjust_frames = False
-        if self.enable_spectrum:
-            raise ValueError("Wan2.2 I2V on Neuron does not support enable_spectrum; T2V does")
-        super().__post_init__()
-
-    @classmethod
-    def video_request_extra_fields(cls) -> frozenset[str]:
-        # Declared so that a request that asks for it is refused, not served without it.
-        return super().video_request_extra_fields() | {"enable_spectrum"}
 
 
 def reference_vae_patch_parallel_size(i2v: bool, height: int, width: int) -> int:
@@ -410,10 +441,12 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
         "boundary_ratio": None if boundary_ratio is None else float(boundary_ratio),
         "generators": generators_for(batch, n),
         "max_sequence_length": int(batch.max_sequence_length or 512),
-        "spectrum": None,
+        # Checked again: the parameters may have changed since the request was built.
+        "noise_reuse": resolve_noise_reuse(batch.noise_reuse_params)
+        if batch.enable_noise_reuse
+        else None,
+        "spectrum": resolve_spectrum(batch.spectrum_params) if batch.enable_spectrum else None,
     }
-    if batch.enable_spectrum:
-        params["spectrum"] = NeuronWanSpectrumParams.resolve(batch.spectrum_params)
     if i2v:
         if params["height"] % 16 or params["width"] % 16:
             # I2V does not round the size.

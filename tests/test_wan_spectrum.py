@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Wan2.2 T2V step skipping (``enable_spectrum``) on CPU, with stand-in experts and the real UniPC scheduler.
+"""Wan2.2 step skipping (``enable_noise_reuse``, ``enable_spectrum``) on CPU, with stand-in experts and the real UniPC scheduler.
 
 From the repository root, with SGLang's diffusion packages installed:
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 SGLANG_NEURON_CPU_MODE=1 python -m unittest discover -s tests -p test_wan_spectrum.py -v
@@ -7,7 +7,6 @@ From the repository root, with SGLang's diffusion packages installed:
 
 from __future__ import annotations
 
-import argparse
 import collections
 import importlib.util
 import itertools
@@ -23,14 +22,19 @@ if importlib.util.find_spec("sglang") is None or importlib.util.find_spec("diffu
     raise unittest.SkipTest("needs SGLang and diffusers")
 
 from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
-from sglang.multimodal_gen.runtime.cache.spectrum import SpectrumMixin
+from sglang.multimodal_gen.runtime.cache.spectrum import ChebyshevForecaster, SpectrumForecaster, SpectrumMixin
+from sglang.multimodal_gen.runtime.entrypoints.cli import generate as generate_cli
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
 
+from sglang_neuron.diffusion import plugin
 from sglang_neuron.diffusion.models.wan2_2 import neuron_wan, wan_pipeline
-from sglang_neuron.diffusion.models.wan2_2.neuron_wan import NeuronWanModel, dit_step_mask
+from sglang_neuron.diffusion.models.wan2_2.neuron_wan import NeuronWanModel, dit_step_mask, spectrum_weights
 
 BOUNDARY = 875.0
 DEFAULT_STEPS = [*range(17), 17, 19, 21, 24, 28, 33, 38]
 WARMUP_12_STEPS = [*range(12), 13, 15, 17, 19, 21, 24, 28, 33, 38]
+SPECTRUM_STEPS = [0, 1, 2, 3, 4, 6, 8, 11, 15, 17, 18, 19, 20, 21, 23, 25, 28, 32, 37]
 
 
 def steps_of(mask):
@@ -91,7 +95,7 @@ def make_model(fail_at=None):
     model.vae_scale_factor_spatial, model.vae_scale_factor_temporal = 8, 4
     model.transformer_config = SimpleNamespace(patch_size=(1, 2, 2))
     model._helpers, model._tensor_cache = {}, {}
-    model._schedulers, model._schedules = {}, {}
+    model._schedulers, model._schedules, model._forecast_rows = {}, {}, None
     model._compile_kwargs = None
     model._cross_attention_kv_cache, model._cross_attention_kv_cache_expert_id = {}, None
     model._compiled_cross_attention_kv_generators = {}
@@ -132,8 +136,19 @@ def reference(steps, num_steps=40, n=1, high=5.0, low=4.0, shift=5.0, boundary=B
     return torch.cat(out)
 
 
-def spectrum(**kwargs):
-    return wan_pipeline.NeuronWanSpectrumParams(**kwargs)
+def reuse(**kwargs):
+    return neuron_wan.NoiseReuseParams(**kwargs)
+
+
+def sglang_forecast(steps, noises, step, params):
+    """SGLang's forecaster, fitted to the noise predictions of ``steps``."""
+    cheb = ChebyshevForecaster(
+        M=params.m, K=params.history_size, lam=params.lam, num_steps=params.tau_num_steps, device=torch.device("cpu")
+    )
+    forecaster = SpectrumForecaster(cheb, taylor_order=params.taylor_order, w=params.w)
+    for i, noise in zip(steps, noises, strict=True):
+        forecaster.update(float(i), noise)
+    return forecaster.predict(float(step))
 
 
 class ScheduleTest(unittest.TestCase):
@@ -181,7 +196,7 @@ class DenoiseTest(unittest.TestCase):
 
     def check(self, params, steps, n=1):
         model = make_model()
-        videos, metrics = generate(model, n=n, spectrum=params)
+        videos, metrics = generate(model, n=n, noise_reuse=params)
         self.assertTrue(torch.equal(videos, reference(steps, n=n)))
         self.assertEqual(len(model.calls), 2 * len(steps) * n)
         return model, metrics
@@ -191,11 +206,11 @@ class DenoiseTest(unittest.TestCase):
         self.assertNotIn("dit_steps", neuron_wan.describe(metrics))
 
     def test_skips(self):
-        _, metrics = self.check(spectrum(), DEFAULT_STEPS)
+        _, metrics = self.check(reuse(), DEFAULT_STEPS)
         self.assertEqual(metrics["num_dit_steps"], 24)
         self.assertEqual(len(metrics["denoise_step_seconds"]), 40)
         self.assertIn("dit_steps=24", neuron_wan.describe(metrics))
-        self.check(spectrum(warmup_steps=12), WARMUP_12_STEPS)
+        self.check(reuse(warmup_steps=12), WARMUP_12_STEPS)
 
     def test_guidance_boundary_and_shift(self):
         for high, low, shift, ratio in itertools.product((1.0, 5.0), (1.0, 4.0), (3.0, 12.0), (0.8, 0.9)):
@@ -206,13 +221,13 @@ class DenoiseTest(unittest.TestCase):
             with self.subTest(high=high, low=low, shift=shift, ratio=ratio, switch=switch):
                 videos, _ = generate(
                     model, num_steps=30, guidance_scale=high, guidance_scale_2=low, flow_shift=shift,
-                    boundary_ratio=ratio, spectrum=spectrum(),
+                    boundary_ratio=ratio, noise_reuse=reuse(),
                 )  # fmt: skip
                 expected = reference(steps, 30, high=high, low=low, shift=shift, boundary=ratio * 1000)
                 self.assertTrue(torch.equal(videos, expected))
 
     def test_on_without_a_skipped_step(self):
-        _, metrics = self.check(spectrum(warmup_steps=40), list(range(40)))
+        _, metrics = self.check(reuse(warmup_steps=40), list(range(40)))
         self.assertIn("dit_steps=40", neuron_wan.describe(metrics))
 
     def test_a_timestep_on_the_boundary_is_high_noise(self):
@@ -220,7 +235,7 @@ class DenoiseTest(unittest.TestCase):
         ratio = timesteps[20] / 1000
         self.assertEqual(neuron_wan.boundary_timestep(ratio, 1000), timesteps[20])
         steps = [*range(21), *(21 + i for i in (0, 2, 4, 7, 11, 16))]
-        videos, _ = generate(make_model(), boundary_ratio=ratio, spectrum=spectrum())
+        videos, _ = generate(make_model(), boundary_ratio=ratio, noise_reuse=reuse())
         self.assertTrue(torch.equal(videos, reference(steps, boundary=timesteps[20])))
 
     def test_compiled_scheduler(self):
@@ -247,9 +262,9 @@ class DenoiseTest(unittest.TestCase):
             patch.object(scheduler, "set_timesteps", set_timesteps),
         ):
             model.compile_helpers(backend=backend)
-            for params, want in zip((spectrum(), spectrum(warmup_steps=12), None), expected, strict=True):
+            for params, want in zip((reuse(), reuse(warmup_steps=12), None), expected, strict=True):
                 calls.clear()
-                videos, _ = generate(model, spectrum=params)
+                videos, _ = generate(model, noise_reuse=params)
                 self.assertLess((videos - want).abs().max().item(), 1e-4)
                 # The scheduler runs on every step, skipped or not.
                 self.assertEqual(calls["wan_unipc_convert"], 40)
@@ -262,9 +277,9 @@ class DenoiseTest(unittest.TestCase):
         self.assertFalse(torch.equal(reference(DEFAULT_STEPS), reference(range(40))))
 
     def test_several_videos_and_requests(self):
-        model, metrics = self.check(spectrum(warmup_steps=12), WARMUP_12_STEPS, n=2)
+        model, metrics = self.check(reuse(warmup_steps=12), WARMUP_12_STEPS, n=2)
         self.assertEqual((metrics["num_videos"], metrics["num_dit_steps"]), (2, 21))  # of each video
-        again, _ = generate(model, spectrum=spectrum())
+        again, _ = generate(model, noise_reuse=reuse())
         self.assertTrue(torch.equal(again, reference(DEFAULT_STEPS)))
         off, _ = generate(model)
         self.assertTrue(torch.equal(off, reference(range(40))))
@@ -272,8 +287,8 @@ class DenoiseTest(unittest.TestCase):
     def test_after_a_failed_request(self):
         model = make_model(fail_at=30)
         with self.assertRaisesRegex(RuntimeError, "stand-in failure"):
-            generate(model, spectrum=spectrum())
-        videos, _ = generate(model, spectrum=spectrum())
+            generate(model, noise_reuse=reuse())
+        videos, _ = generate(model, noise_reuse=reuse())
         self.assertTrue(torch.equal(videos, reference(DEFAULT_STEPS)))
 
     def test_skipped_steps_do_no_model_work(self):
@@ -285,7 +300,7 @@ class DenoiseTest(unittest.TestCase):
         scheduler = model.scheduler_for(5.0)
         step = scheduler.step
         scheduler.step = lambda noise, *a, **k: seen.append(noise) or step(noise, *a, **k)
-        generate(model, spectrum=spectrum())
+        generate(model, noise_reuse=reuse())
         self.assertEqual((len(combines), len(casts)), (24, 24 * 3))
         for i in range(1, 40):
             self.assertEqual(seen[i] is seen[i - 1], i not in DEFAULT_STEPS, i)
@@ -307,19 +322,13 @@ class DenoiseTest(unittest.TestCase):
                 return combined
 
             model._helpers["cfg_gather_combine"] = gather_combine
-            videos, _ = generate(model, spectrum=spectrum())
+            videos, _ = generate(model, noise_reuse=reuse())
             return videos, len(gathers), len(model.calls)
 
         with ThreadPoolExecutor(2) as pool:
             for videos, gathers, calls in pool.map(run, range(2)):
                 self.assertEqual((gathers, calls), (24, 24))
                 self.assertTrue(torch.equal(videos, reference(DEFAULT_STEPS)))
-
-    def test_i2v_model_refuses(self):
-        model = make_model()
-        model.is_i2v = True
-        with self.assertRaisesRegex(ValueError, "enable_spectrum"):
-            generate(model, spectrum=spectrum())
 
     def test_step_p50_is_of_dit_steps(self):
         class Marks:
@@ -338,102 +347,291 @@ class DenoiseTest(unittest.TestCase):
         forward = model.predict_noise
         model.predict_noise = lambda **k: setattr(clock, "time", clock.time + 5.0) or forward(**k)
         with patch.object(neuron_wan, "StageMarks", lambda **kwargs: clock):
-            _, metrics = generate(model, spectrum=spectrum(warmup_steps=0, window_size=9.0))
+            _, metrics = generate(model, noise_reuse=reuse(warmup_steps=0, window_size=9.0))
         self.assertLess(metrics["num_dit_steps"], 20)
         self.assertEqual(metrics["denoise_step_p50_seconds"], 11.0)
 
 
+class SpectrumTest(unittest.TestCase):
+    setUp = DenoiseTest.setUp
+
+    def expected(self, params, steps, n=1, boundary=BOUNDARY):
+        """An independent loop with SGLang's forecaster on the CFG-combined noise, one history per expert."""
+        generator = torch.Generator().manual_seed(7)
+        out = []
+        for latents in [torch.randn(1, 4, 2, 4, 4, generator=generator) for _ in range(n)]:
+            scheduler = neuron_wan.NeuronFlowUniPCMultistepScheduler(
+                num_train_timesteps=1000, shift=5.0, prediction_type="flow_prediction", solver_order=2
+            )
+            scheduler.set_timesteps(40, device="cpu", shift=5.0)
+            scheduler.set_begin_index(0)
+            history = {True: ([], []), False: ([], [])}
+            for i, t in enumerate(int(t) for t in scheduler.timesteps.tolist()):
+                at, noises = history[t >= boundary]
+                if i in steps:
+                    scale, guidance = (0.7, 5.0) if t >= boundary else (0.4, 4.0)
+                    x = latents.to(torch.bfloat16)
+                    pos, neg = (torch.sin(x * scale + torch.tensor([c], dtype=x.dtype) + t / 1000) for c in (0.3, -0.2))
+                    noise = (neg + torch.tensor([guidance])[0] * (pos - neg)).to(latents.dtype)
+                    at.append(i)
+                    noises.append(noise)
+                else:
+                    noise = sglang_forecast(at, noises, i, params)
+                latents = scheduler.step(noise, t, latents, return_dict=False)[0]
+            out.append(latents)
+        return torch.cat(out)
+
+    def check(self, params, steps, n=1):
+        model = make_model()
+        videos, metrics = generate(model, n=n, spectrum=params)
+        self.assertLess((videos - self.expected(params, steps, n)).abs().max().item(), 2e-3)
+        self.assertEqual(len(model.calls), 2 * len(steps) * n)
+        self.assertEqual(metrics["num_dit_steps"], len(steps))
+        return model, videos
+
+    def test_weights_match_sglang(self):
+        torch.manual_seed(0)
+        steps = [0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 26]
+        noises = [torch.randn(1, 4, 2, 4, 4) for _ in steps]
+        grid = itertools.product((0.0, 0.5, 1.0), (1, 2, 3), (1, 2, 4), (0.1, 1.0), (1, 2, 5, 100), (40, 50), (1, 2, 4, 11))
+        for w, order, m, lam, history, horizon, n in grid:
+            params = SpectrumParams(
+                w=w, taylor_order=order, m=m, lam=lam, history_size=history, tau_num_steps=horizon
+            )  # fmt: skip
+            with self.subTest(params=params, n=n):
+                weights = spectrum_weights(steps[:n], steps[n - 1] + 2, params)
+                self.assertEqual(len(weights), n)
+                got = sum(a * noise for a, noise in zip(weights, noises, strict=False))
+                want = sglang_forecast(steps[:n], noises[:n], steps[n - 1] + 2, params)
+                self.assertLess((got - want).abs().max().item(), 2e-3 * max(1.0, want.abs().max().item()))
+
+    def test_schedule(self):
+        low = [False] * 17 + [True] * 23
+        self.assertEqual(steps_of(dit_step_mask(low, 5, 2.0, 0.75, per_stage=True)), SPECTRUM_STEPS)
+        for warmup, window, flex in itertools.product((1, 5, 12, 30), (1.0, 2.0, 4.0), (0.0, 0.75, 3.0)):
+            params = SpectrumParams(warmup_steps=warmup, window_size=window, flex_window=flex)
+            want = sglang_steps(17, params) + [17 + i for i in sglang_steps(23, params)]
+            with self.subTest(params=params):
+                self.assertEqual(steps_of(dit_step_mask(low, warmup, window, flex, per_stage=True)), want)
+
+    def test_matches_a_loop_with_sglang(self):
+        _, one = self.check(SpectrumParams(), SPECTRUM_STEPS)
+        self.assertFalse(torch.equal(one, reference(SPECTRUM_STEPS)))  # a forecast, not the last noise
+        self.check(SpectrumParams(w=0.5, taylor_order=2, m=3, lam=0.2), SPECTRUM_STEPS)
+
+    def test_several_videos_requests_and_a_failure(self):
+        params = SpectrumParams(w=0.5)
+        model, videos = self.check(params, SPECTRUM_STEPS, n=2)
+        again, _ = generate(model, spectrum=params)
+        self.assertTrue(torch.equal(again, videos[:1]))
+        other, _ = generate(model, spectrum=SpectrumParams(w=1.0))
+        self.assertFalse(torch.equal(other, again))
+        self.assertTrue(torch.equal(generate(model, noise_reuse=reuse())[0], reference(DEFAULT_STEPS)))
+        self.assertTrue(torch.equal(generate(model)[0], reference(range(40))))
+        failing = make_model(fail_at=25)
+        with self.assertRaisesRegex(RuntimeError, "stand-in failure"):
+            generate(failing, spectrum=params)
+        self.assertTrue(torch.equal(generate(failing, spectrum=params)[0], again))
+
+    def test_one_graph(self):
+        graphs = []
+
+        def backend(graph, inputs, **options):
+            graphs.append(graph)
+            return graph
+
+        model = make_model()
+        want = generate(make_model(), spectrum=SpectrumParams())[0]
+        model.compile_helpers(backend=backend)
+        model.scheduler_for(5.0)._helpers = {}
+        generate(model, noise_reuse=reuse())
+        before = len(graphs)
+        self.assertLess((generate(model, spectrum=SpectrumParams())[0] - want).abs().max().item(), 1e-4)
+        self.assertEqual(len(graphs), before + 1)
+        for params in (SpectrumParams(warmup_steps=9), SpectrumParams(w=0.3, history_size=3), SpectrumParams(m=2)):
+            generate(model, spectrum=params)
+        generate(model, num_steps=30, spectrum=SpectrumParams())
+        self.assertEqual(len(graphs), before + 1)
+
+    def test_skipped_steps_run_no_dit_and_no_collective(self):
+        model = make_model()
+        gathers = []
+        model.cfg_size = 2
+        model._helpers["cfg_gather_combine"] = lambda noise, scale: gathers.append(1) or noise
+        generate(model, spectrum=SpectrumParams())
+        self.assertEqual((len(gathers), len(model.calls)), (19, 19))
+
+    def test_one_expert_for_both_stages(self):
+        """Only one expert loaded: the stages, and with them the histories, still switch."""
+        for mode in ({"spectrum": SpectrumParams()}, {"noise_reuse": reuse()}):
+            model = make_model()
+            model.transformer_2 = None
+            with self.subTest(mode=mode):
+                videos, metrics = generate(model, **mode)
+                self.assertEqual(metrics["num_dit_steps"], 19 if "spectrum" in mode else 24)
+                self.assertTrue(videos.isfinite().all())
+
+    def test_both_modes_refused(self):
+        with self.assertRaisesRegex(ValueError, "enable_noise_reuse"):
+            generate(make_model(), spectrum=SpectrumParams(), noise_reuse=reuse())
+
+
+class ImageToVideoTest(unittest.TestCase):
+    setUp = DenoiseTest.setUp
+
+    def test_steps_and_condition(self):
+        """I2V: boundary 0.9, bf16 latents, the condition given to every DiT step."""
+        for mode, steps in (
+            ({"noise_reuse": reuse()}, [*range(15), 15, 17, 19, 22, 26, 31, 36]),
+            ({"noise_reuse": reuse(warmup_steps=12)}, [*range(12), 13, 15, 17, 19, 22, 26, 31, 36]),
+            ({"spectrum": SpectrumParams()}, [0, 1, 2, 3, 4, 6, 8, 11, 15, 16, 17, 18, 19, 21, 23, 26, 30, 35]),
+            ({}, list(range(40))),
+        ):
+            with self.subTest(mode=mode):
+                model, seen, stepped = make_model(), [], []
+                model.is_i2v, model.boundary_ratio = True, 0.9
+                condition = torch.full((1, 4, 2, 4, 4), 0.25, dtype=torch.bfloat16)
+                prepare = model.prepare_latents
+                model.prepare_latents = lambda *a, prepare=prepare: [x.to(torch.bfloat16) for x in prepare(*a)]
+                model.prepare_i2v_condition = lambda *a, condition=condition: condition
+                model._helpers["i2v_model_input"] = lambda x, c, seen=seen: seen.append(c) or x + c
+                scheduler = model.scheduler_for(5.0)
+                step = scheduler.step
+                scheduler.step = lambda noise, t, *a, stepped=stepped, step=step, **k: (
+                    stepped.append(noise.dtype) or step(noise, t, *a, **k)
+                )
+                timesteps = model.prepare_timesteps(40, 5.0)[1].timesteps
+                videos, metrics = generate(model, image=torch.zeros(3, 480, 832), **mode)
+                self.assertEqual([timesteps.index(t) for _, t, _ in model.calls[::2]], steps)
+                self.assertTrue(len(seen) == len(steps) and all(c is condition for c in seen))
+                self.assertEqual(set(stepped), {torch.bfloat16})
+                self.assertEqual(len(stepped), 40)
+                self.assertTrue(videos.isfinite().all())
+                self.assertEqual(metrics["task"], "i2v")
+
+
 class RequestTest(unittest.TestCase):
+    classes = (wan_pipeline.NeuronWan22T2VA14BSamplingParam, wan_pipeline.NeuronWan22I2VA14BSamplingParam)
+
     def merged(self, cls=wan_pipeline.NeuronWan22T2VA14BSamplingParam, **user):
         """SGLang's merge of a request into the model's defaults (``from_user_sampling_params_args``)."""
         params = cls()
         params._merge_with_user_params(cls(**user), explicit_fields=set(user))
         return params
 
-    def test_off_by_default(self):
-        self.assertFalse(self.merged().enable_spectrum)
-        self.assertIsNone(self.request(self.merged())["spectrum"])
-        only_params = self.merged(spectrum_params={"warmup_steps": 12})  # as in SGLang
-        self.assertIsNone(self.request(only_params)["spectrum"])
-
     def request(self, params, i2v=False):
-        batch = SimpleNamespace(
-            prompt="p", negative_prompt="", flow_shift=None, boundary_ratio=None, num_outputs_per_prompt=1,
-            height=480, width=832, num_frames=81, num_inference_steps=40, guidance_scale=5.0, guidance_scale_2=5.0,
-            generator=None, seed=1, max_sequence_length=512, condition_image=None, image_path=None,
-            enable_spectrum=params.enable_spectrum, spectrum_params=params.spectrum_params,
-        )  # fmt: skip
+        """The arguments of ``generate`` for a real SGLang request."""
+        batch = Req(sampling_params=params)
+        batch.generator = None
+        batch.condition_image = torch.zeros(3, 480, 832) if i2v else None
         server = SimpleNamespace(pipeline_config=SimpleNamespace(flow_shift=5.0, boundary_ratio=None))
-        return wan_pipeline.request_parameters(batch, server, i2v=i2v)
+        got = wan_pipeline.request_parameters(batch, server, i2v=i2v)
+        return got["noise_reuse"], got["spectrum"]
 
-    def test_reaches_generate(self):
-        for given, expected in (
-            ({}, (None, 2.0, 0.75)),
-            ({"spectrum_params": {}}, (None, 2.0, 0.75)),
-            ({"spectrum_params": {"flex_window": 1.5}}, (None, 2.0, 1.5)),
-            ({"spectrum_params": {"warmup_steps": 5}}, (5, 2.0, 0.75)),
-            ({"spectrum_params": SpectrumParams(warmup_steps=12)}, (12, 2.0, 0.75)),
-            ({"spectrum_params": spectrum(flex_window=1.5)}, (None, 2.0, 1.5)),
+    def test_off_by_default(self):
+        for cls in self.classes:
+            self.assertEqual(self.request(self.merged(cls)), (None, None))
+            self.assertEqual(self.request(self.merged(cls, enable_noise_reuse=False)), (None, None))
+            off = self.merged(cls, enable_noise_reuse=False, noise_reuse_params={"warmup_steps": 12})
+            self.assertEqual(self.request(off), (None, None))
+            only_params = self.merged(cls, spectrum_params={"warmup_steps": 12})  # as in SGLang
+            self.assertEqual(self.request(only_params), (None, None))
+
+    def test_noise_reuse(self):
+        for cls, (given, expected) in itertools.product(
+            self.classes,
+            (
+                ({"enable_noise_reuse": True}, reuse()),
+                ({"enable_noise_reuse": True, "noise_reuse_params": {}}, reuse()),
+                ({"noise_reuse_params": {"warmup_steps": 12}}, reuse(warmup_steps=12)),
+                ({"noise_reuse_params": {"window_size": 3}}, reuse(window_size=3)),
+                ({"enable_noise_reuse": True, "noise_reuse_params": reuse(flex_window=1.5)}, reuse(flex_window=1.5)),
+            ),
         ):
-            with self.subTest(given=given):
-                got = self.request(self.merged(enable_spectrum=True, **given))["spectrum"]
-                self.assertEqual((got.warmup_steps, got.window_size, got.flex_window), expected)
+            with self.subTest(cls=cls.__name__, given=given):
+                self.assertEqual(self.request(self.merged(cls, **given)), (expected, None))
+
+    def test_spectrum(self):
+        for cls, (given, expected) in itertools.product(
+            self.classes,
+            (
+                (None, SpectrumParams()),
+                ({}, SpectrumParams()),
+                ({"w": 0.5, "warmup_steps": 7}, SpectrumParams(w=0.5, warmup_steps=7)),
+                (SpectrumParams(m=3), SpectrumParams(m=3)),
+            ),
+        ):
+            with self.subTest(cls=cls.__name__, given=given):
+                params = self.merged(cls, enable_spectrum=True, spectrum_params=given)
+                self.assertEqual(self.request(params), (None, expected))
+
+    def command_line(self, model, *flags):
+        """The sampling parameters of ``sglang generate``, parsed with the flags of its resolved pipeline."""
+        argv = ["sglang", "generate", "--model-path", model, "--prompt", "p", *flags]
+        with patch("sys.argv", argv):
+            parser = generate_cli.add_multimodal_gen_generate_args(FlexibleArgumentParser())
+            args = parser.parse_args(argv[2:])
+        cls = self.classes["I2V" in model]
+        fields = ("enable_noise_reuse", "noise_reuse_params", "enable_spectrum", "spectrum_params")
+        given = {k: v for k, v in cls.get_cli_args(args).items() if k in fields}
+        return self.request(self.merged(cls, **given))
 
     def test_command_line(self):
-        cls = wan_pipeline.NeuronWan22T2VA14BSamplingParam
-        parser = cls.add_cli_args(argparse.ArgumentParser())
-        args = parser.parse_args(["--enable-spectrum", "--spectrum-warmup-steps", "12"])
-        given = {k: v for k, v in cls.get_cli_args(args).items() if "spectrum" in k}
-        got = self.request(self.merged(**given))["spectrum"]
-        self.assertEqual(got.warmup_steps, 12)
-        args = parser.parse_args(["--spectrum-flex-window", "1.5"])  # SGLang turns the feature on
-        given = {k: v for k, v in cls.get_cli_args(args).items() if "spectrum" in k}
-        got = self.request(self.merged(**given))["spectrum"]
-        self.assertEqual((got.warmup_steps, got.flex_window), (None, 1.5))
+        plugin.register()
+        for model in ("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "Wan-AI/Wan2.2-I2V-A14B-Diffusers"):
+            for flags, expected in (
+                ((), (None, None)),
+                (("--enable-noise-reuse",), (reuse(), None)),
+                (("--noise-reuse-params", '{"warmup_steps": 12}'), (reuse(warmup_steps=12), None)),
+                (("--enable-spectrum",), (None, SpectrumParams())),
+                (("--spectrum-warmup-steps", "12"), (None, SpectrumParams(warmup_steps=12))),
+            ):
+                with self.subTest(model=model, flags=flags):
+                    self.assertEqual(self.command_line(model, *flags), expected)
 
     def test_params_changed_after_the_merge(self):
-        params = self.merged(enable_spectrum=True)
-        params.spectrum_params.warmup_steps = -1
-        with self.assertRaisesRegex(ValueError, "warmup_steps"):
-            self.request(params)
+        for given, name in (
+            ({"enable_spectrum": True}, "spectrum_params"),
+            ({"enable_noise_reuse": True}, "noise_reuse_params"),
+        ):
+            params = self.merged(**given)
+            getattr(params, name).warmup_steps = -1
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "warmup_steps"):
+                self.request(params)
 
     def test_video_api_fields(self):
-        fields = wan_pipeline.NeuronWan22T2VA14BSamplingParam.video_request_extra_fields()
-        self.assertLessEqual({"enable_spectrum", "spectrum_params"}, fields)
-        # Declared for I2V too, so that the request is refused and not served without skipping.
-        self.assertIn("enable_spectrum", wan_pipeline.NeuronWan22I2VA14BSamplingParam.video_request_extra_fields())
+        for cls in self.classes:
+            self.assertLessEqual(
+                {"enable_spectrum", "spectrum_params", "enable_noise_reuse", "noise_reuse_params"},
+                cls.video_request_extra_fields(),
+            )
 
     def test_refused(self):
-        for given, name in (
-            ({"w": 0.5}, "w"),
-            ({"lam": 0.2}, "lam"),
-            ({"m": 3}, "m"),
-            ({"history_size": 7}, "history_size"),
-            ({"tau_num_steps": 40}, "tau_num_steps"),
-            ({"taylor_order": 2}, "taylor_order"),
-            ({"warmup_steps": -1}, "warmup_steps"),
-            ({"warmup_steps": 1.5}, "warmup_steps"),
-            ({"window_size": 0}, "window_size"),
-            ({"flex_window": float("nan")}, "flex_window"),
+        for cls, (given, name) in itertools.product(
+            self.classes,
+            (
+                ({"enable_noise_reuse": "false"}, "enable_noise_reuse"),
+                ({"enable_spectrum": "false"}, "enable_spectrum"),
+                ({"enable_noise_reuse": True, "enable_spectrum": True}, "enable_spectrum"),
+                ({"noise_reuse_params": {"warmup_steps": 12}, "enable_spectrum": True}, "enable_spectrum"),
+                ({"noise_reuse_params": {"w": 0.5}}, "noise_reuse_params"),
+                ({"noise_reuse_params": {"warmup_steps": -1}}, "warmup_steps"),
+                ({"noise_reuse_params": {"warmup_steps": 1.5}}, "warmup_steps"),
+                ({"noise_reuse_params": {"window_size": 0}}, "window_size"),
+                ({"noise_reuse_params": {"flex_window": float("nan")}}, "flex_window"),
+                ({"enable_spectrum": True, "spectrum_params": {"warmup_steps": -1}}, "warmup_steps"),
+                ({"enable_spectrum": True, "spectrum_params": {"w": 2.0}}, "w"),
+                ({"enable_spectrum": True, "spectrum_params": {"nope": 1}}, "spectrum_params"),
+            ),
         ):
-            with self.subTest(given=given), self.assertRaisesRegex(ValueError, rf"\b{name}\b"):
-                self.merged(enable_spectrum=True, spectrum_params=given)
-        with self.assertRaisesRegex(ValueError, "w"):
-            self.merged(enable_spectrum=True, spectrum_params=SpectrumParams(w=0.5))
-        changed = spectrum()
-        changed.warmup_steps = -1
-        with self.assertRaisesRegex(ValueError, "warmup_steps"):
-            self.merged(enable_spectrum=True, spectrum_params=changed)
-        with self.assertRaisesRegex(ValueError, "enable_spectrum"):
-            self.merged(enable_spectrum="false")
-        for given in (False, 0, [], "", "{}"):
-            with self.subTest(given=given), self.assertRaisesRegex(ValueError, "spectrum_params"):
-                self.merged(enable_spectrum=True, spectrum_params=given)
-
-    def test_i2v_refuses(self):
-        with self.assertRaisesRegex(ValueError, "enable_spectrum"):
-            self.merged(wan_pipeline.NeuronWan22I2VA14BSamplingParam, enable_spectrum=True)
-        self.assertFalse(self.merged(wan_pipeline.NeuronWan22I2VA14BSamplingParam).enable_spectrum)
+            with self.subTest(cls=cls.__name__, given=given), self.assertRaisesRegex(ValueError, rf"\b{name}\b"):
+                self.merged(cls, **given)
+        for bad, (flag, name) in itertools.product(
+            (False, 0, [], "", "{}"),
+            (("enable_spectrum", "spectrum_params"), ("enable_noise_reuse", "noise_reuse_params")),
+        ):
+            with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, name):
+                self.merged(**{flag: True, name: bad})
 
 
 if __name__ == "__main__":
