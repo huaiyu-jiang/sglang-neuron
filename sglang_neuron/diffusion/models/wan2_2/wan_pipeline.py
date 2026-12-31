@@ -91,96 +91,44 @@ _I2V_RESOLUTIONS = (
 )
 
 
-# Every rank's host fits Spectrum's m + 1 polynomials for each skipped step; at m = 10000 one fit
-# took 3 s and 2.6 GB. SGLang's default is 4.
-MAX_SPECTRUM_DEGREE = 100
-
-
-def resolve_noise_reuse(params) -> NoiseReuseParams:
-    """A request's ``noise_reuse_params``, checked: ``None``, a dict or a ``NoiseReuseParams``."""
-    if isinstance(params, NoiseReuseParams):
-        params = dataclasses.asdict(params)
-    params = _params_dict("noise_reuse_params", params, NoiseReuseParams)
-    reuse = NoiseReuseParams(**params)
-    # The bounds are SGLang's, for the same names.
-    try:
-        SpectrumParams(
-            warmup_steps=0 if reuse.warmup_steps is None else reuse.warmup_steps,
-            window_size=reuse.window_size,
-            flex_window=reuse.flex_window,
-        )
-    except ValueError as error:
-        raise ValueError(str(error).replace("Spectrum", "noise_reuse_params", 1)) from None
-    return reuse
-
-
-def resolve_spectrum(params) -> SpectrumParams:
-    """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
-    if isinstance(params, SpectrumParams):
-        params = dataclasses.asdict(params)
-    spectrum = SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
-    if spectrum.m > MAX_SPECTRUM_DEGREE:
-        raise ValueError(f"m must be at most {MAX_SPECTRUM_DEGREE}, got {spectrum.m}")
-    return spectrum
-
-
-def noise_reuse_default() -> tuple[bool, Any]:
-    """``(on, params)`` of ``SGLANG_NEURON_WAN_NOISE_REUSE``: ``1``, or the ``noise_reuse_params``
-    as a JSON object, turns noise reuse on for the requests that do not set it."""
+def default_noise_reuse() -> NoiseReuseParams | None:
+    """``SGLANG_NEURON_WAN_NOISE_REUSE``: ``1``, or the ``noise_reuse_params`` as a JSON object."""
     from sglang_neuron.diffusion import envs
 
-    text = (envs.SGLANG_NEURON_WAN_NOISE_REUSE or "0").strip()
-    if text in ("0", "1"):
-        return text == "1", None
-    try:
-        params = json.loads(text)
-        if not isinstance(params, dict):
-            raise ValueError("not a JSON object")
-        resolve_noise_reuse(params)
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            "SGLANG_NEURON_WAN_NOISE_REUSE must be 0, 1 or a JSON object of noise_reuse_params, "
-            f"got {text!r}: {error}"
-        ) from error
-    return True, params
+    text = envs.SGLANG_NEURON_WAN_NOISE_REUSE
+    if text in (None, "0"):
+        return None
+    return NoiseReuseParams(**({} if text == "1" else json.loads(text)))
 
 
 def resolve_step_skipping(
-    request, default: tuple[bool, Any] = (False, None)
+    request, default: NoiseReuseParams | None = None
 ) -> tuple[NoiseReuseParams | None, SpectrumParams | None]:
-    """``(noise reuse, Spectrum)`` of a request, checked; at most one is not ``None``.
+    """``(noise reuse, Spectrum)`` of a request; at most one is not ``None``.
 
-    ``noise_reuse_params`` turns noise reuse on unless ``enable_noise_reuse`` is ``False``. What the
-    request leaves unset comes from ``default`` (``noise_reuse_default``); a request for Spectrum
-    goes before it. A request made from SGLang's own sampling parameters has no noise reuse fields.
+    ``noise_reuse_params`` alone turn noise reuse on, and ``default`` does for a request that sets
+    neither mode.
     """
-    reuse = getattr(request, "enable_noise_reuse", None)
-    params = getattr(request, "noise_reuse_params", None)
-    if reuse is not None and not isinstance(reuse, bool):
-        raise ValueError(f"enable_noise_reuse must be a bool, got {reuse!r}")
-    if not isinstance(request.enable_spectrum, bool):
-        raise ValueError(f"enable_spectrum must be a bool, got {request.enable_spectrum!r}")
-    if reuse is None and params is not None:
-        reuse = True
-    if request.enable_spectrum:
-        if reuse:
-            raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
-        return None, resolve_spectrum(request.spectrum_params)
-    default_reuse, default_params = default
-    if not (default_reuse if reuse is None else reuse):
+    reuse, params, spectrum = (
+        request.enable_noise_reuse,
+        request.noise_reuse_params,
+        request.enable_spectrum,
+    )
+    if not isinstance(spectrum, bool) or not isinstance(reuse, bool | None):
+        raise ValueError("enable_spectrum and enable_noise_reuse must be booleans")
+    if reuse is None:
+        reuse = params is not None or (default is not None and not spectrum)
+    if spectrum and reuse:
+        raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
+    if spectrum:
+        return None, _params(SpectrumParams, request.spectrum_params)
+    if not reuse:
         return None, None
-    return resolve_noise_reuse(default_params if params is None else params), None
+    return default if default and params is None else _params(NoiseReuseParams, params), None
 
 
-def _params_dict(name: str, params, cls) -> dict:
-    if params is None:
-        return {}
-    if not isinstance(params, dict):
-        raise ValueError(f"{name} must be an object, got {params!r}")
-    unknown = set(params) - {f.name for f in dataclasses.fields(cls)}
-    if unknown:
-        raise ValueError(f"unknown {name}: {sorted(map(str, unknown))}")
-    return params
+def _params(cls, params):
+    return params if isinstance(params, cls) else cls(**(params or {}))
 
 
 @dataclass
@@ -195,11 +143,7 @@ class _StepSkippingParams:
         # The Neuron model shards the sequence itself; SGLang's frame alignment for
         # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
         self.adjust_frames = False
-        reuse, _ = resolve_step_skipping(self)
-        if reuse is not None:
-            self.enable_noise_reuse = True
-            if self.noise_reuse_params is not None:  # else the default's may apply
-                self.noise_reuse_params = reuse
+        resolve_step_skipping(self)  # refuses a bad request before it is queued
         super().__post_init__()
 
     @classmethod
@@ -456,7 +400,7 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
     if boundary_ratio is None:
         boundary_ratio = getattr(pipeline_config, "boundary_ratio", None)
     n = int(batch.num_outputs_per_prompt or 1)
-    noise_reuse, spectrum = resolve_step_skipping(batch, noise_reuse_default())
+    noise_reuse, spectrum = resolve_step_skipping(batch, default_noise_reuse())
     params = {
         "negative_prompt": _negative_prompt_of(batch),
         "height": int(batch.height or 480),
@@ -469,8 +413,6 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
         "boundary_ratio": None if boundary_ratio is None else float(boundary_ratio),
         "generators": generators_for(batch, n),
         "max_sequence_length": int(batch.max_sequence_length or 512),
-        # Resolved here for the environment's default and for SGLang's synthetic warmup requests, whose
-        # fields are set without the sampling parameters' own checks.
         "noise_reuse": noise_reuse,
         "spectrum": spectrum,
     }
@@ -595,7 +537,7 @@ class _NeuronWanPipelineBase(ComposedPipelineBase):
 
     def __new__(cls, model_path: str, server_args, *args, **kwargs):
         cls.dit_quantization(server_args)
-        noise_reuse_default()  # refuses a bad value at load, not at the first request
+        default_noise_reuse()  # refuses a bad value at load, not at the first request
         if not is_wan22_a14b(model_path, cls.pipeline_name):
             raise ValueError(
                 f"{model_path} is not a Wan2.2 A14B {cls.pipeline_name} checkpoint with BF16 "

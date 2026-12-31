@@ -663,7 +663,7 @@ def select_expert(
 MIN_DEFAULT_WARMUP_STEPS = 5
 
 
-@dataclass
+@dataclass(frozen=True)
 class NoiseReuseParams:
     """Which steps run the DiT with noise reuse (``dit_step_mask``); the names are SGLang's.
 
@@ -674,6 +674,15 @@ class NoiseReuseParams:
     warmup_steps: int | None = None
     window_size: float = 2.0
     flex_window: float = 0.75
+
+    def __post_init__(self) -> None:
+        from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
+
+        SpectrumParams(  # refuses what is out of SGLang's bounds for the same names
+            warmup_steps=0 if self.warmup_steps is None else self.warmup_steps,
+            window_size=self.window_size,
+            flex_window=self.flex_window,
+        )
 
 
 def dit_step_mask(
@@ -713,14 +722,11 @@ def dit_step_mask(
 
 
 def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
-    """Spectrum's forecast at ``step``, given the expert's DiT steps so far: one weight for each of
-    the last ``history_size`` of ``steps``, in order. The forecast is the weighted sum of their
-    predictions.
+    """Spectrum's forecast at ``step`` as one weight for each of the last ``history_size`` of
+    ``steps``, the stage's DiT steps so far.
 
-    ``params`` is SGLang's ``SpectrumParams``. SGLang's own forecaster gives the weights: it is
-    linear in the predictions, so its forecast from unit vectors is the vector of weights. They
-    depend on step indices only, so the host computes them before the loop. The forecaster gets
-    every step, the ones it drops included: its fit rounds by the order in its ring buffer.
+    SGLang's own forecaster is linear in the predictions, so its forecast from unit vectors is the
+    vector of weights. It gets every step: its fit rounds by the order in its ring buffer.
     """
     from sglang.multimodal_gen.runtime.cache.spectrum import (
         ChebyshevForecaster,
@@ -729,16 +735,23 @@ def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
 
     chebyshev = ChebyshevForecaster(
         M=params.m,
-        K=min(params.history_size, len(steps)),  # it allocates all K
+        K=params.history_size,
         lam=params.lam,
         num_steps=params.tau_num_steps,
         device=torch.device("cpu"),
     )
-    order = int(params.taylor_order)  # SGLang's parameters take 2.0 too
-    forecaster = SpectrumForecaster(chebyshev, taylor_order=order, w=params.w)
+    forecaster = SpectrumForecaster(chebyshev, taylor_order=params.taylor_order, w=params.w)
     for at, unit in zip(steps, torch.eye(len(steps)), strict=True):
         forecaster.update(float(at), unit)
     return forecaster.predict(float(step))[-params.history_size :].tolist()
+
+
+class Forecast(NamedTuple):
+    """Spectrum's part of a request, on the device before its first graph."""
+
+    weights: list[list[torch.Tensor] | None]  # per step: None for a DiT step, else [1] tensors
+    zeros: torch.Tensor  # float32, the latents' shape
+    history_size: int
 
 
 def resolve_guidance(guidance_scale: float | None, guidance_scale_2: float | None, default: float):
@@ -969,7 +982,6 @@ class NeuronWanModel(nn.Module):
 
         self._schedulers: dict[float, NeuronFlowUniPCMultistepScheduler] = {}
         self._schedules: dict[tuple, WanSchedule] = {}
-        self._forecast_rows: tuple[tuple, list] | None = None  # the last Spectrum schedule's
         self._compile_kwargs: dict | None = None
         self._helpers: dict[str, Callable] = {}
         self._tensor_cache: dict[tuple, torch.Tensor] = {}
@@ -1153,30 +1165,19 @@ class NeuronWanModel(nn.Module):
             self._schedules[key] = schedule
         return scheduler, schedule
 
-    def forecast_rows(
-        self, dit_steps: list[bool], low_noise: list[bool], spectrum
-    ) -> list[list[torch.Tensor] | None]:
-        """Per step: ``None`` for a DiT step, else one ``[1]`` device weight for each of the same
-        expert's last ``history_size`` DiT steps. Kept for the next request with the same schedule.
-        """
-        fit = [spectrum.w, spectrum.lam, spectrum.m, spectrum.history_size]
-        fit += [spectrum.tau_num_steps, spectrum.taylor_order]
-        key = (tuple(dit_steps), tuple(low_noise), *fit)
-        if self._forecast_rows is not None and self._forecast_rows[0] == key:
-            return self._forecast_rows[1]
-        rows: list[list[torch.Tensor] | None] = []
-        history: list[int] = []
+    def prepare_forecast(
+        self, dit_steps: list[bool], low_noise: list[bool], spectrum, shape: torch.Size
+    ) -> Forecast:
+        weights: list[list[torch.Tensor] | None] = []
         for i, run in enumerate(dit_steps):
-            if i and low_noise[i] != low_noise[i - 1]:
-                history = []
             if run:
-                history = [*history, i]
-                rows.append(None)
+                weights.append(None)
                 continue
-            weights = spectrum_weights(history, i, spectrum)
-            rows.append([torch.tensor([w], dtype=torch.float32).to(self.device) for w in weights])
-        self._forecast_rows = (key, rows)
-        return rows
+            steps = [j for j in range(i) if dit_steps[j] and low_noise[j] == low_noise[i]]
+            row = spectrum_weights(steps, i, spectrum)
+            weights.append([torch.tensor([w], dtype=torch.float32).to(self.device) for w in row])
+        zeros = torch.zeros(shape, dtype=torch.float32).to(self.device)
+        return Forecast(weights, zeros, spectrum.history_size)
 
     # ---- text -----------------------------------------------------------------------------
 
@@ -1429,17 +1430,14 @@ class NeuronWanModel(nn.Module):
         condition: torch.Tensor | None = None,
         marks: StageMarks | None = None,
         dit_steps: list[bool] | None = None,
-        forecast_rows: list | None = None,
-        history_size: int = 0,
-        forecast_zeros: torch.Tensor | None = None,
+        forecast: Forecast | None = None,
     ) -> tuple[torch.Tensor, list]:
         """The UniPC loop over both experts; returns the final latents and the step marks.
 
         ``dit_steps`` (``dit_step_mask``) marks the steps that run the DiT; ``None`` is all of them.
         A skipped step reuses the last DiT step's noise prediction, after CFG: every rank already
         holds it, so the step runs no DiT, no collective and no graph but the scheduler's. With
-        ``forecast_rows`` it takes the weighted sum of the expert's last ``history_size``
-        predictions instead, added up in float32 from ``forecast_zeros``.
+        ``forecast`` it takes a weighted sum of the stage's last predictions instead.
         ``marks`` marks the start and the end of every step (``num_steps + 1`` marks).
         """
         marks = marks or StageMarks(device_events=False)
@@ -1447,16 +1445,17 @@ class NeuronWanModel(nn.Module):
         if dit_steps is None:
             dit_steps = [True] * len(schedule.timesteps)
         noise_pred = None
-        history: list[torch.Tensor] = []  # the current stage's predictions, for the forecast
+        history: list[torch.Tensor] = []  # the current stage's predictions, for ``forecast``
         history_stage = None
         for i, (host_t, t, run_dit) in enumerate(
             zip(schedule.timesteps, schedule.device_timesteps, dit_steps, strict=True)
         ):
             if not run_dit:
-                if forecast_rows is not None:
-                    noise_pred = self.forecast_noise(
-                        history, forecast_rows[i], forecast_zeros, latents.dtype
-                    )
+                if forecast is not None:
+                    total = forecast.zeros
+                    for noise, weight in zip(history, forecast.weights[i], strict=True):
+                        total = self._helper("add_weighted")(total, noise, weight)
+                    noise_pred = self.cast(total, latents.dtype)
                 latents = scheduler.step(noise_pred, host_t, latents, return_dict=False)[0]
                 step_marks.append(marks.mark())
                 continue
@@ -1494,31 +1493,17 @@ class NeuronWanModel(nn.Module):
                 do_true_cfg, guidance, positive_kwargs, negative_kwargs
             )
             noise_pred = self.cast(noise_pred, latents.dtype)
-            if forecast_rows is not None:
+            if forecast is not None:
                 low_noise = boundary is not None and host_t < boundary
                 if low_noise != history_stage:
                     history, history_stage = [], low_noise
-                history = [*history, noise_pred][-history_size:]
+                history = [*history, noise_pred][-forecast.history_size :]
             latents = scheduler.step(noise_pred, host_t, latents, return_dict=False)[0]
             step_marks.append(marks.mark())
         # Frees the solver history (it pins solver_order + 1 latents) and rewinds to step 0, so the
         # request's next video starts a fresh solve on the same schedule.
         scheduler.reset_solver_state()
         return latents, step_marks
-
-    def forecast_noise(
-        self,
-        history: list[torch.Tensor],
-        weights: list[torch.Tensor],
-        zeros: torch.Tensor,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """The weighted sum of ``history``: one small graph per term, whatever their number."""
-        add_weighted = self._helper("add_weighted")
-        total = zeros
-        for noise, weight in zip(history, weights, strict=True):
-            total = add_weighted(total, noise, weight)
-        return self.cast(total, dtype)
 
     # ---- decode ---------------------------------------------------------------------------
 
@@ -1573,8 +1558,6 @@ class NeuronWanModel(nn.Module):
         [-1, 1] in the VAE dtype; ``None`` on the other ranks.
         """
         t_start = time.perf_counter()
-        if spectrum is not None and noise_reuse is not None:
-            raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
         if generators is None:
             generators = [torch.Generator(device="cpu").manual_seed(0)]
         n = len(generators)
@@ -1599,7 +1582,7 @@ class NeuronWanModel(nn.Module):
         # model keeps; see NeuronFluxModel.generate).
         scheduler, schedule = self.prepare_timesteps(num_steps, flow_shift)
         boundary = boundary_timestep(boundary_ratio, scheduler.config.num_train_timesteps)
-        dit_steps = forecast_rows = forecast_zeros = None
+        dit_steps = forecast = None
         skipping = noise_reuse if noise_reuse is not None else spectrum
         if skipping is not None:
             low_noise = [boundary is not None and t < boundary for t in schedule.timesteps]
@@ -1610,12 +1593,9 @@ class NeuronWanModel(nn.Module):
                 skipping.flex_window,
                 per_stage=spectrum is not None,
             )
-            if spectrum is not None and not all(dit_steps):
-                forecast_rows = self.forecast_rows(dit_steps, low_noise, spectrum)
         noise = self.prepare_latents(height, width, num_frames, generators)
-        if forecast_rows is not None:
-            zeros = torch.zeros(noise[0].shape, dtype=torch.float32)
-            forecast_zeros = zeros.to(self.device)
+        if spectrum is not None:
+            forecast = self.prepare_forecast(dit_steps, low_noise, spectrum, noise[0].shape)
         image_tensor = None
         if self.is_i2v:
             if image is None:
@@ -1657,9 +1637,7 @@ class NeuronWanModel(nn.Module):
                     condition=condition,
                     marks=marks,
                     dit_steps=dit_steps,
-                    forecast_rows=forecast_rows,
-                    history_size=0 if spectrum is None else spectrum.history_size,
-                    forecast_zeros=forecast_zeros,
+                    forecast=forecast,
                 )
                 # Free the denoise-only device tensors before the VAE decode, the request's memory
                 # peak: the cross-attention K/V (about 100 MiB per context per rank at 1080p; the
@@ -1668,8 +1646,7 @@ class NeuronWanModel(nn.Module):
                 self._clear_cross_attention_kv_cache()
                 noise[i] = None
                 if i == n - 1:
-                    condition = prompt_embeds = negative_prompt_embeds = None
-                    forecast_zeros = None
+                    condition = prompt_embeds = negative_prompt_embeds = forecast = None
                 decode_start = marks.mark()
                 video = self.decode(latents)
                 spans.append((denoise_start, decode_start, marks.mark()))
