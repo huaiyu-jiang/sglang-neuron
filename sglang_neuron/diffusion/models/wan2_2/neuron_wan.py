@@ -713,12 +713,14 @@ def dit_step_mask(
 
 
 def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
-    """Spectrum's forecast at ``step`` as one weight per DiT step in ``steps`` (the same expert's
-    last ``history_size`` ones, in order): the forecast is the weighted sum of their predictions.
+    """Spectrum's forecast at ``step``, given the expert's DiT steps so far: one weight for each of
+    the last ``history_size`` of ``steps``, in order. The forecast is the weighted sum of their
+    predictions.
 
     ``params`` is SGLang's ``SpectrumParams``. SGLang's own forecaster gives the weights: it is
     linear in the predictions, so its forecast from unit vectors is the vector of weights. They
-    depend on step indices only, so the host computes them before the loop.
+    depend on step indices only, so the host computes them before the loop. The forecaster gets
+    every step, the ones it drops included: its fit rounds by the order in its ring buffer.
     """
     from sglang.multimodal_gen.runtime.cache.spectrum import (
         ChebyshevForecaster,
@@ -727,7 +729,7 @@ def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
 
     chebyshev = ChebyshevForecaster(
         M=params.m,
-        K=params.history_size,
+        K=min(params.history_size, len(steps)),  # it allocates all K
         lam=params.lam,
         num_steps=params.tau_num_steps,
         device=torch.device("cpu"),
@@ -736,7 +738,7 @@ def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
     forecaster = SpectrumForecaster(chebyshev, taylor_order=order, w=params.w)
     for at, unit in zip(steps, torch.eye(len(steps)), strict=True):
         forecaster.update(float(at), unit)
-    return forecaster.predict(float(step)).tolist()
+    return forecaster.predict(float(step))[-params.history_size :].tolist()
 
 
 def resolve_guidance(guidance_scale: float | None, guidance_scale_2: float | None, default: float):
@@ -1168,7 +1170,7 @@ class NeuronWanModel(nn.Module):
             if i and low_noise[i] != low_noise[i - 1]:
                 history = []
             if run:
-                history = [*history, i][-spectrum.history_size :]
+                history = [*history, i]
                 rows.append(None)
                 continue
             weights = spectrum_weights(history, i, spectrum)

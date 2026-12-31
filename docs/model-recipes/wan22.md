@@ -264,8 +264,10 @@ image, with more motion, fared worse: 0.837 / 0.787 at the default, 0.808 / 0.77
 | Spectrum | `enable_spectrum`, `spectrum_params` | `--enable-spectrum`, `--spectrum-*` | none |
 
 `SGLANG_NEURON_WAN_NOISE_REUSE` is `1`, or the parameters as a JSON object such as
-`'{"warmup_steps": 12}'`. It applies to the requests that set neither mode; a request can still send
-`"enable_noise_reuse": false`. A request's `noise_reuse_params` alone also turns noise reuse on.
+`'{"warmup_steps": 12}'`. It applies to the requests that set neither mode, and its parameters also to
+those that send `"enable_noise_reuse": true` without `noise_reuse_params`. A request's own
+`noise_reuse_params` replace the variable's as a whole, and alone turn noise reuse on;
+`"enable_noise_reuse": false` turns it off.
 
 | `noise_reuse_params` | Default | Effect |
 |---|---|---|

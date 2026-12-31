@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.cache.spectrum import ChebyshevForecaster, Sp
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
 from sglang_neuron.diffusion.models.wan2_2 import neuron_wan, wan_pipeline
+from sglang_neuron.env_registry import refuse_unknown
 from sglang_neuron.diffusion.models.wan2_2.neuron_wan import NeuronWanModel, dit_step_mask, spectrum_weights
 
 BOUNDARY = 875.0
@@ -411,8 +412,7 @@ class SpectrumTest(unittest.TestCase):
                 w=w, taylor_order=order, m=m, lam=lam, history_size=history, tau_num_steps=horizon
             )  # fmt: skip
             with self.subTest(params=params, n=n):
-                kept = steps[:n][-history:]
-                weights = spectrum_weights(kept, steps[n - 1] + 2, params)
+                weights = spectrum_weights(steps[:n], steps[n - 1] + 2, params)
                 got = sum(a * noise for a, noise in zip(weights, noises[:n][-history:], strict=True))
                 want = sglang_forecast(steps[:n], noises[:n], steps[n - 1] + 2, params)
                 self.assertLess((got - want).abs().max().item(), 2e-3 * max(1.0, want.abs().max().item()))
@@ -488,6 +488,20 @@ class SpectrumTest(unittest.TestCase):
                 want = sglang_forecast(range(n), noises[:n], n, params)
                 error = (got - want).abs().max().item() / want.abs().max().item()
                 self.assertLess(error, 0.06)  # float32 rounding of a (nearly) singular fit
+        # After its ring buffer has wrapped, the order in it decides whether that happens.
+        steps = [0, 1, 2, 3, 4, 6, 8, 11, 15]
+        for n, m, history in itertools.product((5, 6, 7, 8, 9), (2, 4), (2, 3, 4, 5)):
+            params = SpectrumParams(lam=0.0, m=m, history_size=history)
+            with self.subTest(n=n, m=m, history=history):
+                weights = spectrum_weights(steps[:n], steps[n - 1] + 1, params)
+                self.assertEqual(len(weights), history)
+                got = sum(a * noise for a, noise in zip(weights, noises[:n][-history:], strict=True))
+                want = sglang_forecast(steps[:n], noises[:n], steps[n - 1] + 1, params)
+                self.assertLess((got - want).abs().max().item(), 0.06 * want.abs().max().item())
+        # A huge history_size allocates no more than the steps need.
+        self.assertEqual(
+            spectrum_weights(steps, 17, SpectrumParams(history_size=10**15)), spectrum_weights(steps, 17, SpectrumParams())
+        )
         for warmup in (1, 5):
             params = SpectrumParams(lam=0.0, warmup_steps=warmup)
             self.assertTrue(generate(make_model(), spectrum=params)[0].isfinite().all())
@@ -674,6 +688,9 @@ class RequestTest(unittest.TestCase):
             given = {k: v for k, v in cls.get_cli_args(parser.parse_args(flags)).items() if "spectrum" in k}
             with self.subTest(flags=flags):
                 self.assertEqual(self.request(self.merged(cls, **given)), (None, expected))
+
+    def test_environment_variable_is_registered(self):
+        refuse_unknown({"SGLANG_NEURON_WAN_NOISE_REUSE": "1"})
 
     def test_environment_default(self):
         name = "SGLANG_NEURON_WAN_NOISE_REUSE"
