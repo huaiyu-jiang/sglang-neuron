@@ -716,43 +716,27 @@ def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
     """Spectrum's forecast at ``step`` as one weight per DiT step in ``steps`` (the same expert's
     last ``history_size`` ones, in order): the forecast is the weighted sum of their predictions.
 
-    ``params`` is SGLang's ``SpectrumParams``. The weights are those of its ``SpectrumForecaster``,
-    which is linear in the predictions: a ridge fit of Chebyshev polynomials over the step index,
-    blended with a discrete Taylor step (``w * chebyshev + (1 - w) * taylor``). They depend on step
-    indices only, so the host computes them before the loop. With ``lam`` 0 and fewer steps than
-    polynomials the fit is singular; the ridge is then at least the jitter SGLang falls back to.
+    ``params`` is SGLang's ``SpectrumParams``. SGLang's own forecaster gives the weights: it is
+    linear in the predictions, so its forecast from unit vectors is the vector of weights. They
+    depend on step indices only, so the host computes them before the loop.
     """
-    weights = torch.zeros(len(steps), dtype=torch.float64)
-    if params.w > 0:
+    from sglang.multimodal_gen.runtime.cache.spectrum import (
+        ChebyshevForecaster,
+        SpectrumForecaster,
+    )
 
-        def design(at: list[int]) -> torch.Tensor:
-            tau = torch.tensor(at, dtype=torch.float64) * 2.0 / params.tau_num_steps - 1.0
-            columns = [torch.ones_like(tau), tau]
-            for _ in range(2, params.m + 1):
-                columns.append(2.0 * tau * columns[-1] - columns[-2])
-            return torch.stack(columns[: params.m + 1], dim=1)
-
-        x = design(steps)
-        xtx = x.T @ x
-        lam = max(params.lam, 1e-6 * xtx.diag().mean().item())
-        ridge = xtx + lam * torch.eye(params.m + 1, dtype=torch.float64)
-        weights += params.w * (design([step]) @ torch.linalg.solve(ridge, x.T))[0]
-    if params.w < 1:
-        taylor = torch.zeros_like(weights)
-        taylor[-1] = 1.0
-        if len(steps) >= 2:
-            k = (step - steps[-1]) / (steps[-1] - steps[-2])
-            order = min(params.taylor_order, len(steps) - 1)
-            # Backward differences of order 1, 2 and 3 and their Newton factors.
-            for factor, difference in (
-                (k, (1, -1)),
-                (k * (k - 1) / 2, (1, -2, 1)),
-                (k * (k - 1) * (k - 2) / 6, (1, -3, 3, -1)),
-            )[:order]:
-                for back, value in enumerate(difference, start=1):
-                    taylor[-back] += factor * value
-        weights += (1.0 - params.w) * taylor
-    return weights.tolist()
+    chebyshev = ChebyshevForecaster(
+        M=params.m,
+        K=params.history_size,
+        lam=params.lam,
+        num_steps=params.tau_num_steps,
+        device=torch.device("cpu"),
+    )
+    order = int(params.taylor_order)  # SGLang's parameters take 2.0 too
+    forecaster = SpectrumForecaster(chebyshev, taylor_order=order, w=params.w)
+    for at, unit in zip(steps, torch.eye(len(steps)), strict=True):
+        forecaster.update(float(at), unit)
+    return forecaster.predict(float(step)).tolist()
 
 
 def resolve_guidance(guidance_scale: float | None, guidance_scale_2: float | None, default: float):

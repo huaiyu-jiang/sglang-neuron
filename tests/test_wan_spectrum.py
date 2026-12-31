@@ -22,7 +22,9 @@ import torch
 if importlib.util.find_spec("sglang") is None or importlib.util.find_spec("diffusers") is None:
     raise unittest.SkipTest("needs SGLang and diffusers")
 
+from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
 from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
+from sglang.multimodal_gen.configs.sample.wan import Wan2_2_I2V_A14B_SamplingParam, Wan2_2_T2V_A14B_SamplingParam
 from sglang.multimodal_gen.runtime.cache.spectrum import ChebyshevForecaster, SpectrumForecaster, SpectrumMixin
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
@@ -472,17 +474,20 @@ class SpectrumTest(unittest.TestCase):
         self.assertEqual((len(gathers), len(model.calls)), (19, 19))
 
     def test_singular_fit(self):
-        """``lam`` 0 with fewer steps than polynomials: SGLang adds a jitter, and so does this."""
+        """Little or no ridge: SGLang adds a jitter only where its factorization fails."""
         torch.manual_seed(0)
         noises = [torch.randn(1, 4, 2, 4, 4) for _ in range(12)]
-        for n, m, lam in itertools.product((1, 2, 3, 5, 9, 12), (1, 4, 6), (0.0, 1e-5)):
+        # Three points and a parabola through them: -3 without a ridge, close to it with SGLang.
+        parabola = spectrum_weights([0, 1, 2], 3, SpectrumParams(m=2, lam=0.0))
+        self.assertAlmostEqual(parabola[1], -3.0, delta=0.3)
+        for n, m, lam in itertools.product((1, 2, 3, 5, 9, 12), (1, 2, 4, 6), (0.0, 1e-6, 1e-5)):
             params = SpectrumParams(lam=lam, m=m)
             with self.subTest(n=n, m=m, lam=lam):
                 weights = spectrum_weights(list(range(n)), n, params)
                 got = sum(a * noise for a, noise in zip(weights, noises[:n], strict=True))
                 want = sglang_forecast(range(n), noises[:n], n, params)
-                # SGLang's own float32 solve rounds by up to a few percent here.
-                self.assertLess((got - want).abs().max().item(), 0.06 * want.abs().max().item())
+                error = (got - want).abs().max().item() / want.abs().max().item()
+                self.assertLess(error, 0.06)  # float32 rounding of a (nearly) singular fit
         for warmup in (1, 5):
             params = SpectrumParams(lam=0.0, warmup_steps=warmup)
             self.assertTrue(generate(make_model(), spectrum=params)[0].isfinite().all())
@@ -552,6 +557,22 @@ class ImageToVideoTest(unittest.TestCase):
                 self.assertTrue(torch.equal(videos, self.expected(steps, mode.get("spectrum"))))
                 self.assertEqual(metrics["task"], "i2v")
 
+    def test_spectrum_graphs(self):
+        """bf16 latents: the weighted add in float32, and a cast back."""
+        model, compiled = make_model(), []
+        model.is_i2v, model.boundary_ratio = True, 0.9
+        prepare = model.prepare_latents
+        model.prepare_latents = lambda *a: [x.to(torch.bfloat16) for x in prepare(*a)]
+        model.prepare_i2v_condition = lambda *a: torch.zeros(1, 4, 2, 4, 4, dtype=torch.bfloat16)
+        model.compile_helpers(backend=lambda graph, inputs, **options: compiled.append(graph) or graph)
+        model._helpers["i2v_model_input"] = torch.add
+        model.scheduler_for(5.0)._helpers = {}
+        counts = []
+        for mode in ({}, {"noise_reuse": reuse()}, {"spectrum": SpectrumParams()}, {"spectrum": SpectrumParams(m=2)}):
+            generate(model, image=torch.zeros(3, 480, 832), **mode)
+            counts.append(len(compiled))
+        self.assertEqual([count - counts[0] for count in counts], [0, 0, 2, 2])
+
     def expected(self, steps, params):
         """An independent I2V loop on bf16 latents; the weights have their own test against SGLang."""
         latents = torch.randn(1, 4, 2, 4, 4, generator=torch.Generator().manual_seed(7)).to(torch.bfloat16)
@@ -594,6 +615,16 @@ class RequestTest(unittest.TestCase):
         server = SimpleNamespace(pipeline_config=SimpleNamespace(flow_shift=5.0, boundary_ratio=None))
         got = wan_pipeline.request_parameters(batch, server, i2v=i2v)
         return got["noise_reuse"], got["spectrum"]
+
+    def test_sglang_sampling_params(self):
+        """A request made from SGLang's own classes, which have no noise reuse fields."""
+        for cls in (SamplingParams, Wan2_2_T2V_A14B_SamplingParam, Wan2_2_I2V_A14B_SamplingParam):
+            with self.subTest(cls=cls.__name__):
+                self.assertEqual(self.request(cls(prompt="x")), (None, None))
+                spectrum = cls(prompt="x", enable_spectrum=True, spectrum_params=SpectrumParams(w=0.5))
+                self.assertEqual(self.request(spectrum), (None, SpectrumParams(w=0.5)))
+                with patch.dict("os.environ", {"SGLANG_NEURON_WAN_NOISE_REUSE": "1"}):
+                    self.assertEqual(self.request(cls(prompt="x")), (reuse(), None))
 
     def test_off_by_default(self):
         for cls in self.classes:
@@ -694,8 +725,9 @@ class RequestTest(unittest.TestCase):
         return params
 
     def test_integral_taylor_order(self):
+        spectrum = SpectrumParams(w=0.5, taylor_order=2.0)
         params = self.merged(enable_spectrum=True, spectrum_params={"w": 0.5, "taylor_order": 2.0})
-        _, spectrum = self.request(params)
+        self.assertEqual(self.request(params), (None, spectrum))
         want, _ = generate_on_host(spectrum=SpectrumParams(w=0.5, taylor_order=2))
         self.assertTrue(torch.equal(generate_on_host(spectrum=spectrum)[0], want))
 

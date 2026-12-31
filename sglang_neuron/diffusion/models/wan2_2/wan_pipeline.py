@@ -110,9 +110,7 @@ def resolve_spectrum(params) -> SpectrumParams:
     """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
     if isinstance(params, SpectrumParams):
         params = dataclasses.asdict(params)
-    spectrum = SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
-    spectrum.taylor_order = int(spectrum.taylor_order)  # SGLang takes 2.0 too
-    return spectrum
+    return SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
 
 
 def noise_reuse_default() -> tuple[bool, Any]:
@@ -143,9 +141,10 @@ def resolve_step_skipping(
 
     ``noise_reuse_params`` turns noise reuse on unless ``enable_noise_reuse`` is ``False``. What the
     request leaves unset comes from ``default`` (``noise_reuse_default``); a request for Spectrum
-    goes before it.
+    goes before it. A request made from SGLang's own sampling parameters has no noise reuse fields.
     """
-    reuse, params = request.enable_noise_reuse, request.noise_reuse_params
+    reuse = getattr(request, "enable_noise_reuse", None)
+    params = getattr(request, "noise_reuse_params", None)
     if reuse is not None and not isinstance(reuse, bool):
         raise ValueError(f"enable_noise_reuse must be a bool, got {reuse!r}")
     if not isinstance(request.enable_spectrum, bool):

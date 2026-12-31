@@ -247,7 +247,7 @@ At 40 steps, 480 x 832 x 81 frames and one seed, against the 40-step video:
 
 | Mode | T2V steps | T2V SSIM, mean / worst frame | I2V steps | I2V SSIM, mean / worst frame |
 |---|---|---|---|---|
-| Noise reuse, default | 24 | 0.897 / 0.844 | 22 | 0.959 / 0.925 |
+| Noise reuse, default | 24 | 0.897 / 0.844 | 22 | 0.958 / 0.925 |
 | Noise reuse, `warmup_steps` 12 | 21 | 0.860 / 0.780 | 20 | 0.950 / 0.902 |
 | Noise reuse, `warmup_steps` 9 (T2V), 10 (I2V) | 19 | 0.809 / 0.721 | 19 | 0.948 / 0.911 |
 | Spectrum, default | 19 | 0.607 / 0.524 | 18 | 0.892 / 0.813 |
