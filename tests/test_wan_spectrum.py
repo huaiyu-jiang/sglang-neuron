@@ -22,13 +22,10 @@ import torch
 if importlib.util.find_spec("sglang") is None or importlib.util.find_spec("diffusers") is None:
     raise unittest.SkipTest("needs SGLang and diffusers")
 
-from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.sample.spectrum import SpectrumParams
 from sglang.multimodal_gen.runtime.cache.spectrum import ChebyshevForecaster, SpectrumForecaster, SpectrumMixin
-from sglang.multimodal_gen.runtime.entrypoints.cli import serve as serve_cli
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 
-from sglang_neuron.diffusion import plugin
 from sglang_neuron.diffusion.models.wan2_2 import neuron_wan, wan_pipeline
 from sglang_neuron.diffusion.models.wan2_2.neuron_wan import NeuronWanModel, dit_step_mask, spectrum_weights
 
@@ -589,13 +586,12 @@ class RequestTest(unittest.TestCase):
         params._merge_with_user_params(cls(**user), explicit_fields=set(user))
         return params
 
-    def request(self, params, i2v=False, config=None):
+    def request(self, params, i2v=False):
         """The arguments of ``generate`` for a real SGLang request."""
         batch = Req(sampling_params=params)
         batch.generator = None
         batch.condition_image = torch.zeros(3, 480, 832) if i2v else None
-        config = config or SimpleNamespace(flow_shift=5.0, boundary_ratio=None)
-        server = SimpleNamespace(pipeline_config=config)
+        server = SimpleNamespace(pipeline_config=SimpleNamespace(flow_shift=5.0, boundary_ratio=None))
         got = wan_pipeline.request_parameters(batch, server, i2v=i2v)
         return got["noise_reuse"], got["spectrum"]
 
@@ -637,7 +633,7 @@ class RequestTest(unittest.TestCase):
                 self.assertEqual(self.request(params), (None, expected))
 
     def test_generate_command_line(self):
-        """``sglang generate`` parses before the plugins load: only SGLang's own flags are there."""
+        """Spectrum has SGLang's own flags; noise reuse has the environment variable."""
         cls = wan_pipeline.NeuronWan22T2VA14BSamplingParam
         parser = cls.add_cli_args(argparse.ArgumentParser())
         for flags, expected in (
@@ -648,36 +644,36 @@ class RequestTest(unittest.TestCase):
             with self.subTest(flags=flags):
                 self.assertEqual(self.request(self.merged(cls, **given)), (None, expected))
 
-    def serve(self, model, *flags):
-        """The pipeline config of ``sglang serve``, from its own parser and server arguments."""
-        argv = ["--model-path", model, *flags]
-        with patch("sys.argv", ["sglang", "serve", *argv]):
-            plugin.register()  # as ``sglang serve`` does before it parses
-            parser = serve_cli.add_multimodal_gen_serve_args(argparse.ArgumentParser())
-            args, unknown = parser.parse_known_args(argv)
-            self.assertEqual(unknown, [])
-            kwargs = {k: v for k, v in vars(args).items() if v is not None}
-            return PipelineConfig.from_kwargs(kwargs)
-
-    def test_serve_command_line(self):
-        for model, cls in zip(("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "Wan-AI/Wan2.2-I2V-A14B-Diffusers"), self.classes):
-            off = self.serve(model)
-            on = self.serve(model, "--enable-noise-reuse")
-            tuned = self.serve(model, "--noise-reuse-params", '{"warmup_steps": 12}')
-            for config, given, expected in (
-                (off, {}, (None, None)),
-                (on, {}, (reuse(), None)),
+    def test_environment_default(self):
+        name = "SGLANG_NEURON_WAN_NOISE_REUSE"
+        tuned = '{"warmup_steps": 12}'
+        for cls, (value, given, expected) in itertools.product(
+            self.classes,
+            (
+                ("", {}, (None, None)),
+                ("0", {}, (None, None)),
+                ("0", {"enable_noise_reuse": True}, (reuse(), None)),
+                ("1", {}, (reuse(), None)),
+                ("{}", {}, (reuse(), None)),
                 (tuned, {}, (reuse(warmup_steps=12), None)),
                 (tuned, {"enable_noise_reuse": True}, (reuse(warmup_steps=12), None)),
                 (tuned, {"noise_reuse_params": {"window_size": 3.0}}, (reuse(window_size=3.0), None)),
                 (tuned, {"enable_noise_reuse": False}, (None, None)),
                 (tuned, {"enable_spectrum": True}, (None, SpectrumParams())),
-            ):
-                with self.subTest(cls=cls.__name__, given=given, expected=expected):
-                    self.assertEqual(self.request(self.merged(cls, **given), config=config), expected)
-        config = self.serve("Wan-AI/Wan2.2-T2V-A14B-Diffusers", "--noise-reuse-params", '{"warmup_steps": -1}')
-        with self.assertRaisesRegex(ValueError, "warmup_steps"):  # at launch
-            wan_pipeline.NeuronWanPipeline("unused", SimpleNamespace(pipeline_config=config))
+            ),
+        ):
+            with self.subTest(cls=cls.__name__, value=value, given=given), patch.dict("os.environ", {name: value}):
+                self.assertEqual(self.request(self.merged(cls, **given)), expected)
+        for value in ("true", "2", "[]", "12", '{"w": 0.5}', '{"warmup_steps": -1}', "{"):
+            with self.subTest(value=value), patch.dict("os.environ", {name: value}):
+                with self.assertRaisesRegex(ValueError, name):
+                    self.request(self.merged())
+                server = SimpleNamespace(pipeline_config=None)
+                with (
+                    patch.object(wan_pipeline.NeuronWanPipeline, "dit_quantization"),
+                    self.assertRaisesRegex(ValueError, name),
+                ):
+                    wan_pipeline.NeuronWanPipeline("unused", server)  # at load
 
     def test_synthetic_warmup_requests(self):
         """SGLang sets their fields without running the sampling parameters' checks."""
