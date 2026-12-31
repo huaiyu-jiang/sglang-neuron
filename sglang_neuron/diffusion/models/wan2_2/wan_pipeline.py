@@ -30,7 +30,6 @@ local directories of that basename (or ``--model-id Wan2.2-T2V-A14B-Diffusers``)
 
 from __future__ import annotations
 
-import argparse
 import dataclasses
 import functools
 import json
@@ -111,7 +110,39 @@ def resolve_spectrum(params) -> SpectrumParams:
     """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
     if isinstance(params, SpectrumParams):
         params = dataclasses.asdict(params)
-    return SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
+    spectrum = SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
+    spectrum.taylor_order = int(spectrum.taylor_order)  # SGLang takes 2.0 too
+    return spectrum
+
+
+def resolve_step_skipping(
+    request, server=None
+) -> tuple[NoiseReuseParams | None, SpectrumParams | None]:
+    """``(noise reuse, Spectrum)`` of a request, checked; at most one is not ``None``.
+
+    ``noise_reuse_params`` turns noise reuse on unless ``enable_noise_reuse`` is ``False``. What the
+    request leaves unset comes from ``server``, the pipeline config with the ``sglang serve`` flags;
+    a request for Spectrum goes before the server's noise reuse.
+    """
+
+    def noise_reuse(source) -> tuple[bool | None, Any]:
+        flag = getattr(source, "enable_noise_reuse", None)
+        params = getattr(source, "noise_reuse_params", None)
+        if flag is not None and not isinstance(flag, bool):
+            raise ValueError(f"enable_noise_reuse must be a bool, got {flag!r}")
+        return (True if flag is None and params is not None else flag), params
+
+    if not isinstance(request.enable_spectrum, bool):
+        raise ValueError(f"enable_spectrum must be a bool, got {request.enable_spectrum!r}")
+    reuse, params = noise_reuse(request)
+    if request.enable_spectrum:
+        if reuse:
+            raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
+        return None, resolve_spectrum(request.spectrum_params)
+    server_reuse, server_params = noise_reuse(server)
+    if not (server_reuse if reuse is None else reuse):
+        return None, None
+    return resolve_noise_reuse(server_params if params is None else params), None
 
 
 def _params_dict(name: str, params, cls) -> dict:
@@ -126,31 +157,40 @@ def _params_dict(name: str, params, cls) -> dict:
 
 
 def add_step_skipping_cli_args(parser) -> None:
-    """Register the noise reuse flags (SGLang's resolved-config hook); ``--enable-spectrum`` and
-    its parameters are SGLang's own flags."""
+    """Register ``sglang serve``'s noise reuse flags (SGLang's resolved-config hook): the default
+    of the requests that set neither. ``sglang generate`` parses its flags before SGLang loads the
+    plugins, so it does not know them."""
     group = parser.add_argument_group("Wan2.2 (Neuron)")
     group.add_argument(
         "--enable-noise-reuse",
         action="store_true",
-        default=argparse.SUPPRESS,
+        default=None,
         help="Run the DiT on part of the denoising steps and reuse its last noise prediction on "
         "the others. Lossy.",
     )
     group.add_argument(
         "--noise-reuse-params",
         type=json.loads,
-        default=argparse.SUPPRESS,
+        default=None,
         help="JSON object with warmup_steps, window_size and flex_window; also turns noise reuse "
         "on.",
     )
 
 
 @dataclass
-class _StepSkippingParams:
-    """Step skipping of a Wan2.2 request: SGLang's ``enable_spectrum`` and Neuron's noise reuse.
+class _StepSkippingConfig:
+    """The ``sglang serve`` defaults of noise reuse."""
 
-    ``noise_reuse_params`` turns noise reuse on unless ``enable_noise_reuse`` is ``False``.
-    """
+    enable_noise_reuse: bool | None = None
+    noise_reuse_params: Any = None  # a dict
+
+    add_pipeline_cli_args = staticmethod(add_step_skipping_cli_args)
+
+
+@dataclass
+class _StepSkippingParams:
+    """Step skipping of a Wan2.2 request (``resolve_step_skipping``): SGLang's
+    ``enable_spectrum`` and Neuron's noise reuse."""
 
     enable_noise_reuse: bool | None = None
     noise_reuse_params: Any = None  # NoiseReuseParams
@@ -159,18 +199,13 @@ class _StepSkippingParams:
         # The Neuron model shards the sequence itself; SGLang's frame alignment for
         # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
         self.adjust_frames = False
-        for name in ("enable_spectrum", "enable_noise_reuse"):
-            value = getattr(self, name)
-            if not isinstance(value, bool) and (name == "enable_spectrum" or value is not None):
-                raise ValueError(f"{name} must be a bool, got {value!r}")
-        if self.enable_noise_reuse is None and self.noise_reuse_params is not None:
+        reuse, spectrum = resolve_step_skipping(self)
+        if reuse is not None:
             self.enable_noise_reuse = True
-        if self.enable_noise_reuse:
-            if self.enable_spectrum:
-                raise ValueError("enable_spectrum and enable_noise_reuse are mutually exclusive")
-            self.noise_reuse_params = resolve_noise_reuse(self.noise_reuse_params)
-        if self.enable_spectrum:
-            self.spectrum_params = resolve_spectrum(self.spectrum_params)
+            if self.noise_reuse_params is not None:  # else the server's may apply
+                self.noise_reuse_params = reuse
+        if spectrum is not None:
+            self.spectrum_params = spectrum
         super().__post_init__()
 
     @classmethod
@@ -184,19 +219,17 @@ class _StepSkippingParams:
 
 
 @dataclass
-class NeuronWan22T2VA14BConfig(Wan2_2_T2V_A14B_Config):
+class NeuronWan22T2VA14BConfig(_StepSkippingConfig, Wan2_2_T2V_A14B_Config):
     """SGLang's Wan2.2 T2V A14B config with the reference flow shift (5.0, not 12.0)."""
 
     flow_shift: float | None = REFERENCE_FLOW_SHIFT
-    add_pipeline_cli_args = staticmethod(add_step_skipping_cli_args)
 
 
 @dataclass
-class NeuronWan22I2VA14BConfig(Wan2_2_I2V_A14B_Config):
+class NeuronWan22I2VA14BConfig(_StepSkippingConfig, Wan2_2_I2V_A14B_Config):
     """SGLang's Wan2.2 I2V A14B config (its flow shift, 5.0, is the reference one)."""
 
     flow_shift: float | None = REFERENCE_FLOW_SHIFT
-    add_pipeline_cli_args = staticmethod(add_step_skipping_cli_args)
 
 
 @dataclass
@@ -429,6 +462,7 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
     if boundary_ratio is None:
         boundary_ratio = getattr(pipeline_config, "boundary_ratio", None)
     n = int(batch.num_outputs_per_prompt or 1)
+    noise_reuse, spectrum = resolve_step_skipping(batch, pipeline_config)
     params = {
         "negative_prompt": _negative_prompt_of(batch),
         "height": int(batch.height or 480),
@@ -441,11 +475,10 @@ def request_parameters(batch: Req, server_args, *, i2v: bool) -> dict:
         "boundary_ratio": None if boundary_ratio is None else float(boundary_ratio),
         "generators": generators_for(batch, n),
         "max_sequence_length": int(batch.max_sequence_length or 512),
-        # Checked again: the parameters may have changed since the request was built.
-        "noise_reuse": resolve_noise_reuse(batch.noise_reuse_params)
-        if batch.enable_noise_reuse
-        else None,
-        "spectrum": resolve_spectrum(batch.spectrum_params) if batch.enable_spectrum else None,
+        # Resolved here for the server's defaults and for SGLang's synthetic warmup requests, whose
+        # fields are set without the sampling parameters' own checks.
+        "noise_reuse": noise_reuse,
+        "spectrum": spectrum,
     }
     if i2v:
         if params["height"] % 16 or params["width"] % 16:
@@ -568,6 +601,8 @@ class _NeuronWanPipelineBase(ComposedPipelineBase):
 
     def __new__(cls, model_path: str, server_args, *args, **kwargs):
         cls.dit_quantization(server_args)
+        # Refuse bad serve flags at launch, not at the first request.
+        resolve_step_skipping(cls.sampling_params_cls(), server_args.pipeline_config)
         if not is_wan22_a14b(model_path, cls.pipeline_name):
             raise ValueError(
                 f"{model_path} is not a Wan2.2 A14B {cls.pipeline_name} checkpoint with BF16 "

@@ -713,17 +713,16 @@ def dit_step_mask(
 
 
 def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
-    """Spectrum's forecast at ``step`` as one weight per DiT step in ``steps`` (the same expert's,
-    in order): the forecast is the weighted sum of their noise predictions.
+    """Spectrum's forecast at ``step`` as one weight per DiT step in ``steps`` (the same expert's
+    last ``history_size`` ones, in order): the forecast is the weighted sum of their predictions.
 
     ``params`` is SGLang's ``SpectrumParams``. The weights are those of its ``SpectrumForecaster``,
     which is linear in the predictions: a ridge fit of Chebyshev polynomials over the step index,
     blended with a discrete Taylor step (``w * chebyshev + (1 - w) * taylor``). They depend on step
-    indices only, so the host computes them before the loop.
+    indices only, so the host computes them before the loop. With ``lam`` 0 and fewer steps than
+    polynomials the fit is singular; the ridge is then at least the jitter SGLang falls back to.
     """
     weights = torch.zeros(len(steps), dtype=torch.float64)
-    recent = steps[-params.history_size :]
-    offset = len(steps) - len(recent)
     if params.w > 0:
 
         def design(at: list[int]) -> torch.Tensor:
@@ -733,15 +732,17 @@ def spectrum_weights(steps: list[int], step: int, params) -> list[float]:
                 columns.append(2.0 * tau * columns[-1] - columns[-2])
             return torch.stack(columns[: params.m + 1], dim=1)
 
-        x = design(recent)
-        ridge = x.T @ x + params.lam * torch.eye(params.m + 1, dtype=torch.float64)
-        weights[offset:] += params.w * (design([step]) @ torch.linalg.solve(ridge, x.T))[0]
+        x = design(steps)
+        xtx = x.T @ x
+        lam = max(params.lam, 1e-6 * xtx.diag().mean().item())
+        ridge = xtx + lam * torch.eye(params.m + 1, dtype=torch.float64)
+        weights += params.w * (design([step]) @ torch.linalg.solve(ridge, x.T))[0]
     if params.w < 1:
         taylor = torch.zeros_like(weights)
         taylor[-1] = 1.0
-        if len(recent) >= 2:
-            k = (step - recent[-1]) / (recent[-1] - recent[-2])
-            order = min(params.taylor_order, len(recent) - 1)
+        if len(steps) >= 2:
+            k = (step - steps[-1]) / (steps[-1] - steps[-2])
+            order = min(params.taylor_order, len(steps) - 1)
             # Backward differences of order 1, 2 and 3 and their Newton factors.
             for factor, difference in (
                 (k, (1, -1)),
@@ -1169,8 +1170,9 @@ class NeuronWanModel(nn.Module):
     def forecast_rows(
         self, dit_steps: list[bool], low_noise: list[bool], spectrum
     ) -> list[list[torch.Tensor] | None]:
-        """Per step: ``None`` for a DiT step, else one ``[1]`` device weight per DiT step so far of
-        the same expert. Kept for the next request with the same schedule."""
+        """Per step: ``None`` for a DiT step, else one ``[1]`` device weight for each of the same
+        expert's last ``history_size`` DiT steps. Kept for the next request with the same schedule.
+        """
         fit = [spectrum.w, spectrum.lam, spectrum.m, spectrum.history_size]
         fit += [spectrum.tau_num_steps, spectrum.taylor_order]
         key = (tuple(dit_steps), tuple(low_noise), *fit)
@@ -1182,7 +1184,7 @@ class NeuronWanModel(nn.Module):
             if i and low_noise[i] != low_noise[i - 1]:
                 history = []
             if run:
-                history.append(i)
+                history = [*history, i][-spectrum.history_size :]
                 rows.append(None)
                 continue
             weights = spectrum_weights(history, i, spectrum)
@@ -1442,6 +1444,7 @@ class NeuronWanModel(nn.Module):
         marks: StageMarks | None = None,
         dit_steps: list[bool] | None = None,
         forecast_rows: list | None = None,
+        history_size: int = 0,
         forecast_zeros: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list]:
         """The UniPC loop over both experts; returns the final latents and the step marks.
@@ -1449,8 +1452,8 @@ class NeuronWanModel(nn.Module):
         ``dit_steps`` (``dit_step_mask``) marks the steps that run the DiT; ``None`` is all of them.
         A skipped step reuses the last DiT step's noise prediction, after CFG: every rank already
         holds it, so the step runs no DiT, no collective and no graph but the scheduler's. With
-        ``forecast_rows`` it takes the weighted sum of the expert's predictions so far instead,
-        added up in float32 from ``forecast_zeros``.
+        ``forecast_rows`` it takes the weighted sum of the expert's last ``history_size``
+        predictions instead, added up in float32 from ``forecast_zeros``.
         ``marks`` marks the start and the end of every step (``num_steps + 1`` marks).
         """
         marks = marks or StageMarks(device_events=False)
@@ -1509,7 +1512,7 @@ class NeuronWanModel(nn.Module):
                 low_noise = boundary is not None and host_t < boundary
                 if low_noise != history_stage:
                     history, history_stage = [], low_noise
-                history.append(noise_pred)
+                history = [*history, noise_pred][-history_size:]
             latents = scheduler.step(noise_pred, host_t, latents, return_dict=False)[0]
             step_marks.append(marks.mark())
         # Frees the solver history (it pins solver_order + 1 latents) and rewinds to step 0, so the
@@ -1621,10 +1624,10 @@ class NeuronWanModel(nn.Module):
                 skipping.flex_window,
                 per_stage=spectrum is not None,
             )
-            if spectrum is not None:
+            if spectrum is not None and not all(dit_steps):
                 forecast_rows = self.forecast_rows(dit_steps, low_noise, spectrum)
         noise = self.prepare_latents(height, width, num_frames, generators)
-        if spectrum is not None:
+        if forecast_rows is not None:
             zeros = torch.zeros(noise[0].shape, dtype=torch.float32)
             forecast_zeros = zeros.to(self.device)
         image_tensor = None
@@ -1669,6 +1672,7 @@ class NeuronWanModel(nn.Module):
                     marks=marks,
                     dit_steps=dit_steps,
                     forecast_rows=forecast_rows,
+                    history_size=0 if spectrum is None else spectrum.history_size,
                     forecast_zeros=forecast_zeros,
                 )
                 # Free the denoise-only device tensors before the VAE decode, the request's memory
