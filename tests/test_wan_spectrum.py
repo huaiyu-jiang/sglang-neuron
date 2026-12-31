@@ -449,6 +449,12 @@ class SpectrumTest(unittest.TestCase):
                 got, _ = generate(model, spectrum=changed)
                 self.assertTrue(torch.equal(got, generate(make_model(), spectrum=changed)[0]))
                 self.assertFalse(torch.equal(got, again))
+        # The same DiT steps, but the switch at step 16, then at step 18.
+        even = SpectrumParams(warmup_steps=0, flex_window=0.0)
+        for boundary in (0.89, 0.865):
+            got, _ = generate(model, spectrum=even, boundary_ratio=boundary)
+            want, _ = generate(make_model(), spectrum=even, boundary_ratio=boundary)
+            self.assertTrue(torch.equal(got, want))
         failing = make_model(fail_at=25)
         with self.assertRaisesRegex(RuntimeError, "stand-in failure"):
             generate(failing, spectrum=params)
@@ -489,7 +495,6 @@ class SpectrumTest(unittest.TestCase):
         model = make_model()
         want = generate(make_model(), spectrum=SpectrumParams())[0]
         model.compile_helpers(backend=backend)
-        model.scheduler_for(5.0)._helpers = {}
         generate(model, noise_reuse=reuse())
         before = len(graphs)
         self.assertLess((generate(model, spectrum=SpectrumParams())[0] - want).abs().max().item(), 1e-4)
@@ -614,7 +619,6 @@ class ImageToVideoTest(unittest.TestCase):
         model.prepare_i2v_condition = lambda *a: torch.zeros(1, 4, 2, 4, 4, dtype=torch.bfloat16)
         model.compile_helpers(backend=lambda graph, inputs, **options: compiled.append(graph) or graph)
         model._helpers["i2v_model_input"] = torch.add
-        model.scheduler_for(5.0)._helpers = {}
         counts = []
         for mode in ({}, {"noise_reuse": reuse()}, {"spectrum": SpectrumParams()}, {"spectrum": SpectrumParams(m=2)}):
             generate(model, image=torch.zeros(3, 480, 832), **mode)
@@ -676,6 +680,7 @@ class RequestTest(unittest.TestCase):
 
     def test_off_by_default(self):
         for cls in self.classes:
+            self.assertFalse(self.merged(cls).adjust_frames)  # 81 frames whatever --num-gpus
             self.assertEqual(self.request(self.merged(cls)), (None, None))
             self.assertEqual(self.request(self.merged(cls, enable_noise_reuse=False)), (None, None))
             off = self.merged(cls, enable_noise_reuse=False, noise_reuse_params={"warmup_steps": 12})
@@ -810,7 +815,7 @@ class RequestTest(unittest.TestCase):
                 ({"noise_reuse_params": {"w": 0.5}}, "noise_reuse_params"),
                 ({"noise_reuse_params": {"warmup_steps": -1}}, "warmup_steps"),
                 ({"noise_reuse_params": {"warmup_steps": 1.5}}, "warmup_steps"),
-                ({"noise_reuse_params": {"window_size": 0}}, "window_size"),
+                ({"noise_reuse_params": {"window_size": 0}}, "noise_reuse_params window_size"),
                 ({"noise_reuse_params": {"flex_window": float("nan")}}, "flex_window"),
                 ({"enable_spectrum": True, "spectrum_params": {"warmup_steps": -1}}, "warmup_steps"),
                 ({"enable_spectrum": True, "spectrum_params": {"w": 2.0}}, "w"),
@@ -820,6 +825,7 @@ class RequestTest(unittest.TestCase):
         ):
             with self.subTest(cls=cls.__name__, given=given), self.assertRaisesRegex(ValueError, rf"\b{name}\b"):
                 self.merged(cls, **given)
+        self.merged(enable_spectrum=True, spectrum_params={"m": 100})
         for bad, (flag, name) in itertools.product(
             (False, 0, [], "", "{}"),
             (("enable_spectrum", "spectrum_params"), ("enable_noise_reuse", "noise_reuse_params")),

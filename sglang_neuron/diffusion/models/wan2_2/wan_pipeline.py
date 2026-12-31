@@ -103,11 +103,14 @@ def resolve_noise_reuse(params) -> NoiseReuseParams:
     params = _params_dict("noise_reuse_params", params, NoiseReuseParams)
     reuse = NoiseReuseParams(**params)
     # The bounds are SGLang's, for the same names.
-    SpectrumParams(
-        warmup_steps=0 if reuse.warmup_steps is None else reuse.warmup_steps,
-        window_size=reuse.window_size,
-        flex_window=reuse.flex_window,
-    )
+    try:
+        SpectrumParams(
+            warmup_steps=0 if reuse.warmup_steps is None else reuse.warmup_steps,
+            window_size=reuse.window_size,
+            flex_window=reuse.flex_window,
+        )
+    except ValueError as error:
+        raise ValueError(str(error).replace("Spectrum", "noise_reuse_params", 1)) from None
     return reuse
 
 
@@ -192,13 +195,11 @@ class _StepSkippingParams:
         # The Neuron model shards the sequence itself; SGLang's frame alignment for
         # --num-gpus (81 -> 253 frames at 64) must not touch num_frames.
         self.adjust_frames = False
-        reuse, spectrum = resolve_step_skipping(self)
+        reuse, _ = resolve_step_skipping(self)
         if reuse is not None:
             self.enable_noise_reuse = True
             if self.noise_reuse_params is not None:  # else the default's may apply
                 self.noise_reuse_params = reuse
-        if spectrum is not None:
-            self.spectrum_params = spectrum
         super().__post_init__()
 
     @classmethod

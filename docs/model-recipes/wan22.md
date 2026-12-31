@@ -261,7 +261,7 @@ image, with more motion, fared worse: 0.837 / 0.787 at the default, 0.808 / 0.77
 | Mode | Python and video API | `sglang generate` | Server default |
 |---|---|---|---|
 | Noise reuse | `enable_noise_reuse`, `noise_reuse_params` | the variable | `SGLANG_NEURON_WAN_NOISE_REUSE` |
-| Spectrum | `enable_spectrum`, `spectrum_params` | `--enable-spectrum`, `--spectrum-*` | none |
+| Spectrum | `enable_spectrum`, `spectrum_params` | `--enable-spectrum`, and SGLang's flags for its parameters (`--spectrum-*`, `--w`, `--taylor-order`, `--history-size`) | none |
 
 `SGLANG_NEURON_WAN_NOISE_REUSE` is `1`, or the parameters as a JSON object such as
 `'{"warmup_steps": 12}'`. It applies to the requests that set neither mode, and its parameters also to
