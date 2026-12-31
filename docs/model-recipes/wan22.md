@@ -280,6 +280,12 @@ expert, whose first step always runs. `spectrum_params` are SGLang's, with SGLan
 warm-up, window and history are per expert. The log line ends with the number of steps that ran the
 DiT (`dit_steps=24`), and `step_p50` is the median of those steps.
 
+Noise reuse adds no compiled graph. Spectrum adds one small graph for T2V and two for I2V. SGLang's
+warmup requests have too few steps to skip any, so the first Spectrum request compiles them. Spectrum
+also keeps the current expert's predictions on the device, up to `history_size` of them, each the
+size of the latents: at most 10 at the defaults and 40 steps, by shape about 430 MB per rank for
+T2V at 1080p.
+
 ## FP8 on Trn3
 
 On Trn3, `--quantization fp8` runs the T2V DiT's block projections on FP8 weights, in both experts.
@@ -417,6 +423,6 @@ is expected. The 3600 s lock timeout lets the other ranks wait while one rank co
 - A DiT quantization other than `fp8`, FP8 on a host other than Trn3, FP8 for I2V, ignored layers
   (`--quantization-ignored-layers`, `--component-quantization-ignored-layers.*`), and any other
   component's quantization flag (such as `--text-encoder-quantization`), at model load.
-- Noise reuse and Spectrum in one request ([Step skipping](#step-skipping)).
+- Noise reuse and Spectrum in one request, and a Spectrum `m` above 100 ([Step skipping](#step-skipping)).
 - Cache-DiT is not implemented.
 - One prompt per request; several videos per prompt run one after another.

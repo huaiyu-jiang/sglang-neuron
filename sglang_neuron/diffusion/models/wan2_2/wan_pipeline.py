@@ -91,6 +91,11 @@ _I2V_RESOLUTIONS = (
 )
 
 
+# Every rank's host fits Spectrum's m + 1 polynomials for each skipped step; at m = 10000 one fit
+# took 3 s and 2.6 GB. SGLang's default is 4.
+MAX_SPECTRUM_DEGREE = 100
+
+
 def resolve_noise_reuse(params) -> NoiseReuseParams:
     """A request's ``noise_reuse_params``, checked: ``None``, a dict or a ``NoiseReuseParams``."""
     if isinstance(params, NoiseReuseParams):
@@ -110,7 +115,10 @@ def resolve_spectrum(params) -> SpectrumParams:
     """A request's ``spectrum_params``, checked: ``None``, a dict or a ``SpectrumParams``."""
     if isinstance(params, SpectrumParams):
         params = dataclasses.asdict(params)
-    return SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
+    spectrum = SpectrumParams(**_params_dict("spectrum_params", params, SpectrumParams))
+    if spectrum.m > MAX_SPECTRUM_DEGREE:
+        raise ValueError(f"m must be at most {MAX_SPECTRUM_DEGREE}, got {spectrum.m}")
+    return spectrum
 
 
 def noise_reuse_default() -> tuple[bool, Any]:

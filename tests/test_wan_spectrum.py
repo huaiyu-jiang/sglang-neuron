@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from torch.overrides import TorchFunctionMode
 
 if importlib.util.find_spec("sglang") is None or importlib.util.find_spec("diffusers") is None:
     raise unittest.SkipTest("needs SGLang and diffusers")
@@ -440,10 +441,43 @@ class SpectrumTest(unittest.TestCase):
         self.assertFalse(torch.equal(other, again))
         self.assertTrue(torch.equal(generate(model, noise_reuse=reuse())[0], reference(DEFAULT_STEPS)))
         self.assertTrue(torch.equal(generate(model)[0], reference(range(40))))
+        # The kept weights are only for the same schedule and the same fit.
+        for other in ({"m": 2}, {"lam": 1.0}, {"tau_num_steps": 40}, {"history_size": 2}, {"taylor_order": 3}):
+            changed = SpectrumParams(**{"w": 0.5, **other})
+            with self.subTest(other=other):
+                generate(model, spectrum=params)
+                got, _ = generate(model, spectrum=changed)
+                self.assertTrue(torch.equal(got, generate(make_model(), spectrum=changed)[0]))
+                self.assertFalse(torch.equal(got, again))
         failing = make_model(fail_at=25)
         with self.assertRaisesRegex(RuntimeError, "stand-in failure"):
             generate(failing, spectrum=params)
         self.assertTrue(torch.equal(generate(failing, spectrum=params)[0], again))
+
+    def test_nothing_is_made_in_the_loop(self):
+        """The weights and zeros go to the device before the request's first graph."""
+        made = []
+
+        class Factories(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func in (torch.tensor, torch.zeros, torch.zeros_like, torch.ones, torch.full, torch.eye):
+                    made.append(func)
+                return func(*args, **(kwargs or {}))
+
+        counts = []
+        for mode in ({"noise_reuse": reuse()}, {"spectrum": SpectrumParams()}):
+            model = make_model()
+            denoise = model.denoise
+
+            def watched(*args, denoise=denoise, **kwargs):
+                with Factories():
+                    return denoise(*args, **kwargs)
+
+            model.denoise = watched
+            made.clear()
+            generate(model, **mode)
+            counts.append(collections.Counter(made))
+        self.assertEqual(counts[0], counts[1])
 
     def test_one_graph(self):
         graphs = []
@@ -781,6 +815,7 @@ class RequestTest(unittest.TestCase):
                 ({"enable_spectrum": True, "spectrum_params": {"warmup_steps": -1}}, "warmup_steps"),
                 ({"enable_spectrum": True, "spectrum_params": {"w": 2.0}}, "w"),
                 ({"enable_spectrum": True, "spectrum_params": {"nope": 1}}, "spectrum_params"),
+                ({"enable_spectrum": True, "spectrum_params": {"m": 101}}, "m"),
             ),
         ):
             with self.subTest(cls=cls.__name__, given=given), self.assertRaisesRegex(ValueError, rf"\b{name}\b"):
